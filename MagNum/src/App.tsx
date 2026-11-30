@@ -132,6 +132,8 @@ const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     setGeminiThinking,
     chatgptThink,
     setChatgptThink,
+    zaiThinking,
+    setZaiThinking,
     termLines,
     termCwd,
     sendTerminalInput,
@@ -158,6 +160,11 @@ const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const order: ('low' | 'medium' | 'high')[] = ['low', 'medium', 'high'];
     setGeminiThinking(order[(order.indexOf(geminiThinking) + 1) % 3]);
   }, [geminiThinking, setGeminiThinking]);
+
+  const cycleZaiThinking = useCallback(() => {
+    const order: ('low' | 'high' | 'max')[] = ['low', 'high', 'max'];
+    setZaiThinking(order[(order.indexOf(zaiThinking) + 1) % 3]);
+  }, [zaiThinking, setZaiThinking]);
 
   const handleOpenFolder = useCallback(async () => {
     try {
@@ -249,6 +256,8 @@ const [theme, setTheme] = useState<'dark' | 'light'>(() => {
           onGeminiThinkingChange={setGeminiThinking}
           chatgptThink={chatgptThink}
           onChatgptThinkChange={setChatgptThink}
+          zaiThinking={zaiThinking}
+          onZaiThinkingChange={setZaiThinking}
           currentLang={language}
           onLanguageChange={handleLanguageChange}
           currentTheme={theme}
@@ -315,21 +324,33 @@ const [theme, setTheme] = useState<'dark' | 'light'>(() => {
                 onCycleThinking={cycleGeminiThinking}
                 chatgptThink={chatgptThink}
                 onToggleChatgptThink={() => setChatgptThink(!chatgptThink)}
-                providers={providersStatus}
-                onConnectProvider={(p) => sendAction(p === 'gemini' ? 'connect_gemini' : p === 'chatgpt' ? 'connect_chatgpt' : 'open_browser')}
-                onShowProvider={(p) => sendAction('show_provider_browser', { provider: p })}
-                onHideProvider={(p) => sendAction('hide_provider_browser', { provider: p })}
-                onDisconnectProvider={async (p) => {
-                  const modelName = p === 'gemini' ? 'Gemini' : p === 'chatgpt' ? 'ChatGPT' : 'DeepSeek';
-                  const ok = await confirmDialog({
-                    title: t.disconnectModelTitle(modelName),
-                    message: t.disconnectModelMsg(modelName),
-                    confirmLabel: t.confirmDisconnect,
-                    cancelLabel: t.cancel,
-                    danger: true
-                  });
-                  if (ok) sendAction(p === 'gemini' ? 'logout_gemini' : p === 'chatgpt' ? 'logout_chatgpt' : 'logout');
-                }}
+                 zaiThinking={zaiThinking}
+                 onCycleZaiThinking={cycleZaiThinking}
+                 onConnectProvider={(p) => sendAction(
+                   p === 'gemini' ? 'connect_gemini'
+                   : p === 'chatgpt' ? 'connect_chatgpt'
+                   : p === 'zai' ? 'connect_zai'
+                   : 'open_browser'
+                 )}
+                 providers={providersStatus}
+                 onShowProvider={(p) => sendAction('show_provider_browser', { provider: p })}
+                 onHideProvider={(p) => sendAction('hide_provider_browser', { provider: p })}
+                 onDisconnectProvider={async (p) => {
+                   const modelName = p === 'gemini' ? 'Gemini' : p === 'chatgpt' ? 'ChatGPT' : p === 'zai' ? 'Z.ai' : 'DeepSeek';
+                   const ok = await confirmDialog({
+                     title: t.disconnectModelTitle(modelName),
+                     message: t.disconnectModelMsg(modelName),
+                     confirmLabel: t.confirmDisconnect,
+                     cancelLabel: t.cancel,
+                     danger: true
+                   });
+                   if (ok) sendAction(
+                     p === 'gemini' ? 'logout_gemini'
+                     : p === 'chatgpt' ? 'logout_chatgpt'
+                     : p === 'zai' ? 'logout_zai'
+                     : 'logout'
+                   );
+                 }}
                 providerLocked={Boolean(currentSessionId)}
                 lang={language}
               />
@@ -368,7 +389,9 @@ isRunning={isRunning}
                         onCycleThinking={cycleGeminiThinking}
                         chatgptThink={chatgptThink}
                         onToggleChatgptThink={() => setChatgptThink(!chatgptThink)}
-                        onToggleDeepThink={() => {
+                         zaiThinking={zaiThinking}
+                         onCycleZaiThinking={cycleZaiThinking}
+                         onToggleDeepThink={() => {
                           setIsDeepThink(!isDeepThink);
                           sendAction('set_deep_think', { enabled: !isDeepThink });
                         }}

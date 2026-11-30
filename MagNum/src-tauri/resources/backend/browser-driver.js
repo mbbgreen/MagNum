@@ -1,5 +1,23 @@
 'use strict';
 
+const os = require('node:os');
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { ensureNativeWindowAwake } = require('./stealth');
+
+function runPsEncoded(script, extraEnv = {}) {
+  return new Promise((resolve) => {
+    const b64 = Buffer.from(script, 'utf16le').toString('base64');
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand', b64],
+      { windowsHide: true, timeout: 10000, env: { ...process.env, ...extraEnv } },
+      (err, stdout) => resolve(err ? '' : String(stdout || '').trim())
+    );
+  });
+}
+
 const DS_MSG = {
   en: {
     closed: 'DeepSeek session was closed. Please reconnect.',
@@ -364,8 +382,19 @@ class DeepSeekDriver {
   }
 
   async findInputElement() {
-    const selectors = ['#chat-input', 'textarea#chat-input', 'textarea', '[contenteditable="true"]'];
+    const selectors = [
+      'textarea[placeholder*="DeepSeek" i]',
+      'textarea[placeholder*="Message" i]',
+      '#chat-input',
+      'textarea#chat-input',
+      'textarea',
+      '[contenteditable="true"]'
+    ];
     for (const sel of selectors) {
+      const loc = this.page.locator(sel).last();
+      if (await loc.isVisible({ timeout: 150 }).catch(() => false)) return loc;
+    }
+    for (const sel of ['#chat-input, textarea', '[contenteditable="true"]']) {
       const loc = this.page.locator(sel).last();
       if (await loc.isVisible({ timeout: 1000 }).catch(() => false)) return loc;
     }
@@ -417,7 +446,8 @@ class DeepSeekDriver {
             if (!el) continue;
             let scope = el;
             for (let up = 0; up < 6 && scope; up++) {
-              const b = Array.from(scope.querySelectorAll('button, div[role="button"]')).find(isRemove);
+              const b = Array.from(scope.querySelectorAll('button, div[role="button"]')).find(isRemove)
+                || scope.querySelector('div._8402d8c[tabindex="0"], div[tabindex="0"]:last-child');
               if (b) { b.click(); return true; }
               scope = scope.parentElement;
             }
@@ -431,6 +461,271 @@ class DeepSeekDriver {
   }
 
   
+  async _getComposerState() {
+    if (!this.page || this.page.isClosed()) return null;
+    return await this.page.evaluate(() => {
+      const ta = Array.from(document.querySelectorAll('#chat-input, textarea, [contenteditable="true"]'))
+        .reverse()
+        .find(e => {
+          const r = e.getBoundingClientRect();
+          const st = window.getComputedStyle(e);
+          return r && r.width > 10 && r.height > 10 && st.display !== 'none' && st.visibility !== 'hidden';
+        });
+      if (!ta) return null;
+
+      let toolbarHost = ta.parentElement;
+      for (let i = 0; i < 5 && toolbarHost; i++) {
+        if (toolbarHost.querySelector('.ds-button--primary.ds-button--circle')) break;
+        toolbarHost = toolbarHost.parentElement;
+      }
+      const composerShell = (toolbarHost && toolbarHost.parentElement) || toolbarHost || document.body;
+
+      const val = ((ta.value !== undefined ? ta.value : ta.innerText) || '').replace(/\u00a0/g, ' ');
+      const beforeTa = (node) => (ta.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
+
+      const pasteOrigBtns = Array.from(composerShell.querySelectorAll('button')).filter(b =>
+        beforeTa(b) && /paste original|вставить оригинал|粘贴原文/i.test((b.innerText || b.textContent || '').trim())
+      );
+
+      const rawCards = Array.from(composerShell.querySelectorAll('.ds-animated-size-item, ._25c7358')).filter(el => {
+        if (!beforeTa(el)) return false;
+        const r = el.getBoundingClientRect();
+        return r && r.width > 10 && r.height > 10;
+      });
+      const topCards = rawCards.filter(el => !rawCards.some(o => o !== el && o.contains(el)));
+
+      const pastedLabels = Array.from(composerShell.querySelectorAll('div, span')).filter(el =>
+        el.children.length === 0 &&
+        beforeTa(el) &&
+        /^pasted text(?:\.txt)?$/i.test((el.textContent || '').trim())
+      );
+
+      const pastedCount = Math.max(pasteOrigBtns.length, pastedLabels.length);
+      const cardCount = Math.max(topCards.length, pastedCount);
+
+      const sendBtn = Array.from(composerShell.querySelectorAll('div[role="button"], button')).reverse().find(b => {
+        const cls = (b.className || '').toString();
+        return cls.includes('ds-button--primary') && cls.includes('ds-button--circle');
+      });
+      const sendReady = Boolean(
+        sendBtn &&
+        !sendBtn.hasAttribute('disabled') &&
+        sendBtn.getAttribute('aria-disabled') !== 'true' &&
+        !(sendBtn.className || '').toString().includes('ds-button--disabled')
+      );
+
+      return {
+        val,
+        valLen: val.trim().length,
+        pastedCount,
+        cardCount,
+        sendReady
+      };
+    }).catch(() => null);
+  }
+
+  async _waitForPasteAccepted(preSnap, expectedLen, timeoutMs = 1500) {
+    const deadline = Date.now() + timeoutMs;
+    const minTextLen = Math.max(1, Math.min(Math.floor(expectedLen * 0.7), 10));
+    while (Date.now() < deadline) {
+      if (this.isAborted || !this.page || this.page.isClosed()) return false;
+      const snap = await this._getComposerState();
+      if (snap) {
+        if (snap.pastedCount > preSnap.pastedCount || snap.cardCount > preSnap.cardCount) {
+          return true;
+        }
+        if (snap.valLen >= minTextLen && snap.valLen > preSnap.valLen) {
+          return true;
+        }
+      }
+      await this.page.waitForTimeout(80);
+    }
+    return false;
+  }
+
+  async _pasteViaOsClipboard(text) {
+    if (process.platform !== 'win32') return false;
+    const stamp = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const setPath = path.join(os.tmpdir(), `magnum-ds-clip-set-${stamp}.txt`);
+    const prevPath = path.join(os.tmpdir(), `magnum-ds-clip-prev-${stamp}.txt`);
+    const prevImgPath = path.join(os.tmpdir(), `magnum-ds-clip-prev-${stamp}.png`);
+    let mode = '';
+
+    try {
+      fs.writeFileSync(setPath, text, 'utf8');
+      const setScript = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$setPath = $env:MAGNUM_CLIP_SET_PATH
+$prevPath = $env:MAGNUM_CLIP_PREV_PATH
+$prevImgPath = $env:MAGNUM_CLIP_PREV_IMG_PATH
+try {
+  if (-not [System.Windows.Forms.Clipboard]::ContainsText() -and [System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+    [Console]::Out.WriteLine('__FILEDROP__')
+    exit 0
+  }
+  $mode = '__OK_EMPTY__'
+  if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+    $old = [System.Windows.Forms.Clipboard]::GetText()
+    if ($old) {
+      [System.IO.File]::WriteAllText($prevPath, $old, [System.Text.Encoding]::UTF8)
+      $mode = '__OK_PREV_TEXT__'
+    }
+  } elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+    $img = [System.Windows.Forms.Clipboard]::GetImage()
+    if ($img) {
+      $img.Save($prevImgPath, [System.Drawing.Imaging.ImageFormat]::Png)
+      $img.Dispose()
+      $mode = '__OK_PREV_IMG__'
+    }
+  }
+  $txt = [System.IO.File]::ReadAllText($setPath, [System.Text.Encoding]::UTF8)
+  [System.Windows.Forms.Clipboard]::SetDataObject($txt, $true, 10, 100)
+  [Console]::Out.WriteLine($mode)
+} catch {
+  [Console]::Out.WriteLine('__ERR__' + $_.Exception.Message)
+}
+`;
+      mode = await runPsEncoded(setScript, {
+        MAGNUM_CLIP_SET_PATH: setPath,
+        MAGNUM_CLIP_PREV_PATH: prevPath,
+        MAGNUM_CLIP_PREV_IMG_PATH: prevImgPath,
+      });
+
+      if (mode !== '__OK_PREV_TEXT__' && mode !== '__OK_PREV_IMG__' && mode !== '__OK_EMPTY__') {
+        return false;
+      }
+
+      await this.page.keyboard.down('Control');
+      await this.page.waitForTimeout(35 + Math.floor(Math.random() * 35));
+      await this.page.keyboard.press('v');
+      await this.page.waitForTimeout(35 + Math.floor(Math.random() * 35));
+      await this.page.keyboard.up('Control');
+      await this.page.waitForTimeout(320 + Math.floor(Math.random() * 180));
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (mode === '__OK_PREV_TEXT__' || mode === '__OK_PREV_IMG__' || mode === '__OK_EMPTY__') {
+        const restoreScript = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$prevPath = $env:MAGNUM_CLIP_PREV_PATH
+$prevImgPath = $env:MAGNUM_CLIP_PREV_IMG_PATH
+try {
+  if ($prevPath -and (Test-Path -LiteralPath $prevPath)) {
+    $old = [System.IO.File]::ReadAllText($prevPath, [System.Text.Encoding]::UTF8)
+    if ($old) { [System.Windows.Forms.Clipboard]::SetDataObject($old, $true, 10, 100) }
+  } elseif ($prevImgPath -and (Test-Path -LiteralPath $prevImgPath)) {
+    $bytes = [System.IO.File]::ReadAllBytes($prevImgPath)
+    $ms = New-Object System.IO.MemoryStream(, $bytes)
+    $img = [System.Drawing.Image]::FromStream($ms)
+    [System.Windows.Forms.Clipboard]::SetImage($img)
+    $img.Dispose()
+    $ms.Dispose()
+  } else {
+    [System.Windows.Forms.Clipboard]::Clear()
+  }
+} catch {}
+`;
+        await runPsEncoded(restoreScript, {
+          MAGNUM_CLIP_PREV_PATH: prevPath,
+          MAGNUM_CLIP_PREV_IMG_PATH: prevImgPath,
+        }).catch(() => {});
+      }
+      try { fs.unlinkSync(setPath); } catch {}
+      try { fs.unlinkSync(prevPath); } catch {}
+      try { fs.unlinkSync(prevImgPath); } catch {}
+    }
+  }
+
+  async _dispatchSyntheticPaste(text) {
+    return await this.page.evaluate((content) => {
+      const el = Array.from(document.querySelectorAll('#chat-input, textarea, [contenteditable="true"]'))
+        .reverse()
+        .find(e => {
+          const r = e.getBoundingClientRect();
+          return r && r.width > 10 && r.height > 10;
+        });
+      if (!el) return false;
+      el.focus();
+      try {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', content);
+        el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+        return true;
+      } catch {
+        return false;
+      }
+    }, text).catch(() => false);
+  }
+
+  async _fillComposerHuman(input, text) {
+    const fullText = String(text || '');
+    await ensureNativeWindowAwake(this.page).catch(() => {});
+
+    const clickedInput = await this.humanClick(input);
+    if (!clickedInput) await input.focus().catch(() => {});
+    await this.page.waitForTimeout(Math.floor(Math.random() * 140) + 120);
+
+    const preSnap = (await this._getComposerState()) || { valLen: 0, pastedCount: 0, cardCount: 0, sendReady: false };
+
+    if (preSnap.valLen > 0) {
+      await this.page.keyboard.press('Control+a').catch(() => {});
+      await this.page.waitForTimeout(60);
+      await this.page.keyboard.press('Backspace').catch(() => {});
+      await this.page.waitForTimeout(80);
+      preSnap.valLen = 0;
+    }
+
+    if (fullText.length <= 60 && !/[\r\n]/.test(fullText)) {
+      await this.page.keyboard.type(fullText, { delay: Math.floor(Math.random() * 24) + 24 });
+      const ok = await this._waitForPasteAccepted(preSnap, fullText.length, 600);
+      if (ok) return preSnap;
+    } else {
+      const osPasted = await this._pasteViaOsClipboard(fullText);
+      if (osPasted && await this._waitForPasteAccepted(preSnap, fullText.length, 1500)) {
+        return preSnap;
+      }
+
+      await input.focus().catch(() => {});
+      const synPasted = await this._dispatchSyntheticPaste(fullText);
+      if (synPasted && await this._waitForPasteAccepted(preSnap, fullText.length, 1000)) {
+        return preSnap;
+      }
+    }
+
+    try {
+      const CHUNK = 2500;
+      for (let i = 0; i < fullText.length; i += CHUNK) {
+        await this.page.keyboard.insertText(fullText.slice(i, i + CHUNK));
+        if (i + CHUNK < fullText.length) {
+          await this.page.waitForTimeout(Math.floor(Math.random() * 35) + 20);
+        }
+      }
+    } catch {}
+
+    const checkAfter = await this._getComposerState();
+    const minExpected = Math.max(1, Math.min(Math.floor(fullText.trim().length * 0.7), 20));
+    if (!checkAfter || (checkAfter.valLen < minExpected && checkAfter.pastedCount <= preSnap.pastedCount && checkAfter.cardCount <= preSnap.cardCount)) {
+      await this.page.evaluate((content) => {
+        const el = Array.from(document.querySelectorAll('#chat-input, textarea')).reverse().find(e => e.offsetParent !== null)
+          || document.querySelector('#chat-input, textarea');
+        if (!el) return;
+        el.focus();
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set
+          || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+        if (setter) setter.call(el, content);
+        else el.value = content;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }, fullText);
+      await this.page.waitForTimeout(220);
+    }
+
+    return preSnap;
+  }
+
   async sendMessage(text, options = {}) {
     if (options.lang) this.lang = options.lang === 'fa' ? 'fa' : 'en';
     if (!this.page || this.page.isClosed()) throw new Error(this.t('closed'));
@@ -473,79 +768,62 @@ class DeepSeekDriver {
       throw new Error(this.t('notReady'));
     }
 
-    const clickedInput = await this.humanClick(input);
-    if (!clickedInput) await input.focus();
-    await this.page.waitForTimeout(Math.floor(Math.random() * 140) + 120);
+    const preSnap = await this._fillComposerHuman(input, text);
 
-    const fullText = String(text);
-
-    try {
-      if (fullText.length <= 80 && !fullText.includes('\
-') && !fullText.includes('\')) {
-        await this.page.keyboard.type(fullText, { delay: Math.floor(Math.random() * 25) + 22 });
-      } else {
-        const CHUNK = 900;
-        for (let i = 0; i < fullText.length; i += CHUNK) {
-          await this.page.keyboard.insertText(fullText.slice(i, i + CHUNK));
-          if (i + CHUNK < fullText.length) {
-            await this.page.waitForTimeout(Math.floor(Math.random() * 35) + 20);
-          }
-        }
-      }
-    } catch (e) {}
-
-    const isWritten = await this.page.evaluate((expectedLen) => {
-      const el = document.querySelector('#chat-input, textarea');
-      const val = el ? (el.value || el.innerText || '') : '';
-      return val.trim().length >= Math.min(expectedLen * 0.7, 30);
-    }, fullText.length);
-
-    if (!isWritten) {
-      await this.page.evaluate((content) => {
-        const el = document.querySelector('#chat-input') || document.querySelector('textarea');
-        if (!el) return;
-        el.focus();
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set
-          || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-        if (setter) setter.call(el, content);
-        else el.value = content;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      }, fullText);
-      await this.page.waitForTimeout(220);
+    const sendWaitDeadline = Date.now() + 15000;
+    while (Date.now() < sendWaitDeadline) {
+      if (this.isAborted) return false;
+      const snap = await this._getComposerState();
+      if (snap && snap.sendReady) break;
+      await this.page.waitForTimeout(150);
     }
 
-    await this.page.waitForTimeout(Math.floor(Math.random() * 350) + 320);
+    await this.page.waitForTimeout(Math.floor(Math.random() * 350) + 300);
 
     let isSent = await this.clickSendButton();
     if (!isSent) {
-      await input.focus();
+      await input.focus().catch(() => {});
       await this.page.keyboard.press('Enter');
     }
 
-    await this.page.waitForTimeout(450);
+    await this.page.waitForTimeout(500);
 
     const postCheck = await this.extractLiveState();
+    if (postCheck?.isLoginPage) {
+      const err = new Error('DS_SESSION_EXPIRED');
+      err.code = 'DS_SESSION_EXPIRED';
+      throw err;
+    }
     if (!postCheck?.hasActiveCaptcha) {
-      const stillHasContent = await this.page.evaluate(() => {
-        const el = document.querySelector('#chat-input, textarea');
-        return el && (el.value || el.innerText || '').trim().length > 5;
-      });
-      if (stillHasContent) {
+      const postSnap = await this._getComposerState();
+      const stillPending = Boolean(
+        postSnap && (
+          postSnap.valLen > 0 ||
+          postSnap.pastedCount > preSnap.pastedCount ||
+          postSnap.cardCount > preSnap.cardCount
+        )
+      );
+      if (stillPending) {
         const retried = await this.clickSendButton();
         if (!retried) {
-          await input.focus();
+          await input.focus().catch(() => {});
           await this.page.keyboard.press('Enter');
         }
-        await this.page.waitForTimeout(300);
+        await this.page.waitForTimeout(350);
+        const postRetryCheck = await this.extractLiveState();
+        if (postRetryCheck?.isLoginPage) {
+          const err = new Error('DS_SESSION_EXPIRED');
+          err.code = 'DS_SESSION_EXPIRED';
+          throw err;
+        }
       }
     }
 
     return true;
   }
 
-  
-  async extractLiveState() {
+
+    async extractLiveState() {
     if (!this.page || this.page.isClosed()) return null;
     try {
       return await this.page.evaluate(() => {
@@ -770,17 +1048,19 @@ class DeepSeekDriver {
 
         const url = location.href || '';
         const ph = (el) => (el.getAttribute && (el.getAttribute('placeholder') || '')) || '';
-        const inputs = Array.from(document.querySelectorAll('input'));
-        const phoneOrEmail = inputs.some(i => /phone|email|mobile/i.test(ph(i)));
-        const password = inputs.some(i => i.type === 'password' || /password/i.test(ph(i)));
-        const codeInput = inputs.some(i => /code|otp|verification/i.test(ph(i)));
+        const inputs = Array.from(document.querySelectorAll('input'))
+          .filter(i => visible(i) && !i.closest('.ds-markdown'));
+        const phoneOrEmail = inputs.some(i => /phone|email|mobile|手机|邮箱/i.test(ph(i)));
+        const password = inputs.some(i => i.type === 'password' || /password|密码/i.test(ph(i)));
+        const codeInput = inputs.some(i => /code|otp|verification|验证码/i.test(ph(i)));
         const loginBtn = Array.from(document.querySelectorAll('div[role="button"], button, a')).some(el => {
+          if (!visible(el) || el.closest('.ds-markdown, pre, code')) return false;
           const t = (el.innerText || el.textContent || '').trim();
-          return /^(log in|sign in|log in with google|continue with google|send code)$/i.test(t);
+          return /^(log in|sign in|log in with google|continue with google|login with apple|send code|登录)$/i.test(t);
         });
-        const authForm = !!document.querySelector(
-          '.ds-auth-form-wrapper, .ds-sign-in-form-wrapper, .ds-sign-in-form__main'
-        );
+        const authForm = Array.from(document.querySelectorAll(
+          '.ds-auth-form-wrapper, .ds-sign-in-form-wrapper, .ds-sign-up-form-wrapper, .ds-sign-in-form__main, .ds-auth-form__main-hero'
+        )).some(visible);
         const rawToken = localStorage.getItem('userToken');
         let hasToken = false;
         if (rawToken) {
@@ -896,6 +1176,12 @@ class DeepSeekDriver {
         const state = await this.extractLiveState();
         if (!state) continue;
 
+        if (state.isLoginPage) {
+          const err = new Error('DS_SESSION_EXPIRED');
+          err.code = 'DS_SESSION_EXPIRED';
+          throw err;
+        }
+
         if (state.hasActiveCaptcha) {
           const captchaCb = onCaptcha || this._onCaptcha;
           if (typeof captchaCb === 'function') {
@@ -910,12 +1196,6 @@ class DeepSeekDriver {
           }
           const err = new Error('CAPTCHA_REQUIRED');
           err.code = 'CAPTCHA_REQUIRED';
-          throw err;
-        }
-
-        if (state.isLoginPage) {
-          const err = new Error('DS_SESSION_EXPIRED');
-          err.code = 'DS_SESSION_EXPIRED';
           throw err;
         }
 
@@ -1017,10 +1297,8 @@ class DeepSeekDriver {
         if (captchaJustResolved && !sawRunning && !state.hasRetryButton && !state.hasNetworkError) {
           captchaWaitTicks++;
           if (captchaWaitTicks === 6) {
-            const unsent = await this.page.evaluate(() => {
-              const el = document.querySelector('#chat-input, textarea');
-              return el && (el.value || el.innerText || '').trim().length > 5;
-            }).catch(() => false);
+            const snap = await this._getComposerState();
+            const unsent = Boolean(snap && (snap.valLen > 0 || snap.pastedCount > 0));
             if (unsent) {
               await this.clickSendButton();
             }
@@ -1109,22 +1387,20 @@ class DeepSeekDriver {
       await this.page.keyboard.press(process.platform === 'darwin' ? 'Meta+j' : 'Control+j');
       await this.page.waitForTimeout(600);
 
-      const isInputEmpty = await this.page.evaluate(() => {
+      const isCleanNewChat = await this.page.evaluate(() => {
+        const onHome = !/\/chat\//i.test(location.pathname);
         const input = document.querySelector('#chat-input, textarea');
-        return input ? (input.value || '') === '' : false;
+        const emptyText = input ? (input.value || '').trim() === '' : false;
+        const hasTurns = document.querySelectorAll('[data-virtual-list-item-key], .ds-message').length > 0;
+        const hasCards = document.querySelectorAll('.ds-animated-size-item, ._25c7358').length > 0;
+        return onHome && emptyText && !hasTurns && !hasCards;
       });
 
-      if (!isInputEmpty) {
+      if (!isCleanNewChat) {
         let clicked = false;
         const newChatLoc = this.page.locator('div[tabindex="0"], div[role="button"]').filter({ hasText: /new chat/i }).first();
         if (await newChatLoc.isVisible({ timeout: 500 }).catch(() => false)) {
           clicked = await this.humanClick(newChatLoc);
-        }
-        if (!clicked) {
-          const plusLoc = this.page.locator('div[role="button"].ds-button--capsule, div.ds-button--icon-relative-m').first();
-          if (await plusLoc.isVisible({ timeout: 500 }).catch(() => false)) {
-            clicked = await this.humanClick(plusLoc);
-          }
         }
         if (!clicked) {
           await this.page.goto('https://chat.deepseek.com/', { waitUntil: 'domcontentloaded' });

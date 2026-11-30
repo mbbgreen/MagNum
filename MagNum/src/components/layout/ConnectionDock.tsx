@@ -3,8 +3,8 @@ import { Globe, LogOut, ChevronDown, Check, MonitorOff, Lock } from 'lucide-reac
 import { Language, translations } from '../../i18n/translations';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
-export type ProviderName = 'deepseek' | 'gemini' | 'chatgpt';
-export interface ProvidersStatus { deepseek: ConnectionStatus; gemini: ConnectionStatus; chatgpt: ConnectionStatus; }
+export type ProviderName = 'deepseek' | 'gemini' | 'chatgpt' | 'zai';
+export interface ProvidersStatus { deepseek: ConnectionStatus; gemini: ConnectionStatus; chatgpt: ConnectionStatus; zai: ConnectionStatus; }
 
 interface ConnectionDockProps {
   providers: ProvidersStatus;
@@ -21,7 +21,8 @@ interface ConnectionDockProps {
 const META: Record<ProviderName, { label: string; color: string }> = {
   deepseek: { label: 'DeepSeek', color: 'var(--accent-green)' },
   gemini: { label: 'Gemini', color: '#4285f4' },
-  chatgpt: { label: 'ChatGPT', color: '#10a37f' }
+  chatgpt: { label: 'ChatGPT', color: '#10a37f' },
+  zai: { label: 'Z.ai', color: '#8b5cf6' }
 };
 
 export const ConnectionDock: React.FC<ConnectionDockProps> = ({
@@ -145,6 +146,7 @@ export const ConnectionDock: React.FC<ConnectionDockProps> = ({
           {row('deepseek')}
           {row('gemini')}
           {row('chatgpt')}
+          {row('zai')}
         </div>
       )}
     </div>

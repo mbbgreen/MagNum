@@ -2,6 +2,7 @@ import { ModelProvider } from '../types';
 
 export const MODEL_CHAR_LIMITS: Record<ModelProvider, number> = {
   gemini: 250000,
+  zai: 150000,
   chatgpt: 65000,
   deepseek: 65000,
 };
@@ -22,6 +23,7 @@ export function getCharCounterThreshold(limit: number): number {
 export function getProviderDisplayName(provider?: ModelProvider | string | null): string {
   if (provider === 'gemini') return 'Gemini';
   if (provider === 'chatgpt') return 'ChatGPT';
+  if (provider === 'zai') return 'Z.ai';
   return 'DeepSeek';
 }
 

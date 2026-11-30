@@ -26,6 +26,8 @@ interface SettingsViewProps {
   onGeminiThinkingChange?: (level: 'low' | 'medium' | 'high') => void;
   chatgptThink?: boolean;
   onChatgptThinkChange?: (enabled: boolean) => void;
+  zaiThinking?: 'low' | 'high' | 'max';
+  onZaiThinkingChange?: (level: 'low' | 'high' | 'max') => void;
   currentLang: Language;
   onLanguageChange: (lang: Language) => void;
   currentTheme: 'dark' | 'light';
@@ -48,6 +50,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onGeminiThinkingChange,
   chatgptThink = true,
   onChatgptThinkChange,
+  zaiThinking,
+  onZaiThinkingChange,
   currentLang,
   onLanguageChange,
   currentTheme,
@@ -563,6 +567,8 @@ background: 'var(--bg-surface)',
             onGeminiThinkingChange={(lv) => onGeminiThinkingChange && onGeminiThinkingChange(lv)}
             chatgptThink={chatgptThink !== false}
             onChatgptThinkChange={(en) => onChatgptThinkChange && onChatgptThinkChange(en)}
+            zaiThinking={zaiThinking || 'high'}
+            onZaiThinkingChange={(lv) => onZaiThinkingChange && onZaiThinkingChange(lv)}
           />
         )}
 
