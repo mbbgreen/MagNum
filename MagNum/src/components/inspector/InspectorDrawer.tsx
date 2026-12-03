@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import Editor from '@monaco-editor/react';
 import {
   ArrowLeft, ArrowRight, RotateCw, Globe, Maximize2, Minimize2, Search,
@@ -9,11 +10,15 @@ import { RightPanelTab, FileNode, EditSummary, EditDetail, ChatMessage, DiffLine
 import { getFileLanguage } from '../../utils/language';
 import { Language, translations } from '../../i18n/translations';
 import { embeddedBrowser } from '../../utils/embeddedBrowser';
+import { useAnimatedMount } from '../../hooks/useAnimatedMount';
+import { CollapsibleBlock } from '../shared/CollapsibleBlock';
+import { MotionCheckMark } from '../shared/MotionControls';
 
 type PanelKey = Exclude<RightPanelTab, null>;
 
 interface InspectorDrawerProps {
   tab: RightPanelTab;
+  suspended?: boolean;
   openTabs?: PanelKey[];
   onSelectTab: (tab: PanelKey) => void;
   onCloseTab: (tab: PanelKey) => void;
@@ -61,8 +66,8 @@ const getPanelMenuItems = (t: typeof translations['en']): { key: PanelKey; label
   { key: 'changes', label: t.tabChanges, icon: <Diff size={14} />, shortcut: 'Ctrl+E' }
 ];
 
-
 const PanelAddMenu: React.FC<{
+  open: boolean;
   pos: { top: number; left: number };
   anchorRef: { current: HTMLElement | null };
   openTabs: PanelKey[];
@@ -72,27 +77,35 @@ const PanelAddMenu: React.FC<{
   onOpenUrl: (q: string) => void;
   onClose: () => void;
   lang?: Language;
-}> = ({ pos, anchorRef, openTabs, fileTree, onAddTab, onOpenFile, onOpenUrl, onClose, lang = 'en' }) => {
+}> = ({ open, pos, anchorRef, openTabs, fileTree, onAddTab, onOpenFile, onOpenUrl, onClose, lang = 'en' }) => {
   const t = translations[lang] || translations.en;
   const isFa = lang === 'fa';
   const panelMenuItems = getPanelMenuItems(t);
   const [query, setQuery] = useState('');
   const boxRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const { mounted, visible } = useAnimatedMount(open, 180);
 
-  useEffect(() => { inputRef.current?.focus(); }, []);
   useEffect(() => {
+    if (open) {
+      setQuery('');
+      setTimeout(() => inputRef.current?.focus(), 20);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (boxRef.current && boxRef.current.contains(t)) return;
-      if (anchorRef.current && anchorRef.current.contains(t)) return;
+      const target = e.target as Node;
+      if (boxRef.current && boxRef.current.contains(target)) return;
+      if (anchorRef.current && anchorRef.current.contains(target)) return;
       onClose();
     };
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
     return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
-  }, [onClose, anchorRef]);
+  }, [open, onClose, anchorRef]);
 
   const q = query.trim().toLowerCase();
   const items = panelMenuItems.filter(it => !q || it.label.toLowerCase().includes(q));
@@ -109,10 +122,15 @@ const PanelAddMenu: React.FC<{
   const fileHits = q ? files.filter(f => f.toLowerCase().includes(q)).slice(0, 6) : [];
   const rowStyle: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 9, padding: '7px 9px', borderRadius: 7, cursor: 'pointer', fontSize: 12.5, color: 'var(--text-main)' };
 
-  return (
+  if (!mounted) return null;
+
+  return createPortal(
     <div
       ref={boxRef}
       dir={isFa ? 'rtl' : 'ltr'}
+      className="mg-popover"
+      data-origin="top-start"
+      data-state={visible ? 'open' : 'closed'}
       style={{
         position: 'fixed', top: pos.top, left: pos.left, width: 284,
         background: 'var(--bg-popover)', border: '1px solid var(--border-subtle)', borderRadius: 12,
@@ -120,7 +138,7 @@ const PanelAddMenu: React.FC<{
         display: 'flex', flexDirection: 'column', gap: 2
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '6px 8px', borderBottom: '1px solid var(--border-subtle)', marginBottom: 4 }}>
+      <div className="mg-search-box" style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '6px 8px', borderBottom: '1px solid var(--border-subtle)', marginBottom: 4 }}>
         <Search size={13} color="var(--text-dim)" />
         <input
           ref={inputRef}
@@ -137,7 +155,7 @@ const PanelAddMenu: React.FC<{
         />
       </div>
       {items.map(it => (
-        <div key={it.key} className="hover-bright" style={rowStyle} onClick={() => { onAddTab(it.key); onClose(); }}>
+        <div key={it.key} className="dropdown-item" style={{ ...rowStyle, justifyContent: 'flex-start' }} onClick={() => { onAddTab(it.key); onClose(); }}>
           <span style={{ color: 'var(--text-muted)', display: 'flex' }}>{it.icon}</span>
           <span style={{ fontWeight: 600 }}>{it.label}</span>
           {openTabs.includes(it.key) && <span style={{ fontSize: 10, color: 'var(--text-dim)' }}>{t.tabOpenBadge}</span>}
@@ -148,7 +166,7 @@ const PanelAddMenu: React.FC<{
         <>
           <div style={{ height: 1, background: 'var(--border-subtle)', margin: '4px 0' }} />
           {fileHits.map(f => (
-            <div key={f} className="hover-bright" style={rowStyle} onClick={() => { onOpenFile(f); onClose(); }} title={f}>
+            <div key={f} className="dropdown-item" style={{ ...rowStyle, justifyContent: 'flex-start' }} onClick={() => { onOpenFile(f); onClose(); }} title={f}>
               <FileText size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
               <span dir="ltr" className="code-font" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f}</span>
             </div>
@@ -158,13 +176,14 @@ const PanelAddMenu: React.FC<{
       {q && (
         <>
           <div style={{ height: 1, background: 'var(--border-subtle)', margin: '4px 0' }} />
-          <div className="hover-bright" style={rowStyle} onClick={() => { onOpenUrl(query.trim()); onClose(); }}>
+          <div className="dropdown-item" style={{ ...rowStyle, justifyContent: 'flex-start' }} onClick={() => { onOpenUrl(query.trim()); onClose(); }}>
             <Globe size={13} color="var(--accent-green)" style={{ flexShrink: 0 }} />
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.searchWebFor(query.trim())}</span>
           </div>
         </>
       )}
-    </div>
+    </div>,
+    document.body
   );
 };
 
@@ -177,23 +196,34 @@ const FileTreeNode: React.FC<{ node: FileNode; depth: number; selected: string; 
         className="hover-bright"
         style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '3px 6px', paddingLeft: 6 + depth * 10, borderRadius: 4, cursor: 'pointer', fontSize: 11.5, color: selected === node.relPath ? 'var(--accent-green)' : 'var(--text-muted)', background: selected === node.relPath ? 'var(--accent-green-dim)' : 'transparent' }}
       >
-        <span style={{ color: 'var(--text-dim)', fontSize: 10 }}>{node.isDir ? (open ? '▾' : '▸') : '•'}</span>
+        {node.isDir ? (
+          <span className="mg-chevron" data-open={open ? 'true' : 'false'} style={{ color: 'var(--text-dim)', fontSize: 10, display: 'inline-flex' }}>
+            <ChevronRight size={11} />
+          </span>
+        ) : (
+          <span style={{ color: 'var(--text-dim)', fontSize: 10 }}>•</span>
+        )}
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
       </div>
-      {node.isDir && open && (node.children || []).map(c => (
-        <FileTreeNode key={c.relPath} node={c} depth={depth + 1} selected={selected} onOpen={onOpen} />
-      ))}
+      {node.isDir && (
+        <CollapsibleBlock open={open} durationMs={200}>
+          {(node.children || []).map(c => (
+            <FileTreeNode key={c.relPath} node={c} depth={depth + 1} selected={selected} onOpen={onOpen} />
+          ))}
+        </CollapsibleBlock>
+      )}
     </div>
   );
 };
 
-const navBtnStyle: React.CSSProperties = { background: 'transparent', border: 'none', color: 'var(--text-muted)', padding: 4, borderRadius: 6, cursor: 'pointer', display: 'flex', flexShrink: 0 };
+const navBtnStyle: React.CSSProperties = { color: 'var(--text-muted)', padding: 5, borderRadius: 6 };
 
-
-const BrowserPanel: React.FC<{ lang?: Language }> = ({ lang = 'en' }) => {
+const BrowserPanel: React.FC<{ active: boolean; lang?: Language }> = ({ active, lang = 'en' }) => {
   const t = translations[lang] || translations.en;
   const isFa = lang === 'fa';
   const hostRef = useRef<HTMLDivElement>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const [addr, setAddr] = useState('');
   const [pageTitle] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -201,20 +231,27 @@ const BrowserPanel: React.FC<{ lang?: Language }> = ({ lang = 'en' }) => {
   const addrFocused = useRef(false);
 
   const syncRect = useCallbackSafe(async () => {
+    if (!activeRef.current) return;
     const el = hostRef.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
     if (r.width < 10 || r.height < 10) return;
     try {
       await embeddedBrowser.showIn({ x: r.left, y: r.top, width: r.width, height: r.height });
-      setReady(true);
-      setError(null);
+      if (activeRef.current) {
+        setReady(true);
+        setError(null);
+      }
     } catch (e: any) {
       setError(String(e?.message || e));
     }
   });
 
   useEffect(() => {
+    if (!active) {
+      embeddedBrowser.hide();
+      return;
+    }
     let ro: ResizeObserver | null = null;
     let alive = true;
     (async () => {
@@ -233,9 +270,10 @@ const BrowserPanel: React.FC<{ lang?: Language }> = ({ lang = 'en' }) => {
       window.removeEventListener('resize', onWinResize);
       embeddedBrowser.hide();
     };
-  }, [syncRect]);
+  }, [active, syncRect]);
 
   useEffect(() => {
+    if (!active) return;
     const iv = setInterval(async () => {
       try {
         const u = embeddedBrowser.getActiveUrl();
@@ -244,7 +282,7 @@ const BrowserPanel: React.FC<{ lang?: Language }> = ({ lang = 'en' }) => {
       } catch {}
     }, 1500);
     return () => clearInterval(iv);
-  }, []);
+  }, [active]);
 
   const submit = async () => {
     const v = addr.trim();
@@ -260,9 +298,9 @@ const BrowserPanel: React.FC<{ lang?: Language }> = ({ lang = 'en' }) => {
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '6px 8px', borderBottom: '1px solid var(--border-subtle)', flexShrink: 0 }}>
-        <button className="hover-bright" onClick={() => embeddedBrowser.back()} title={t.browserBack} style={navBtnStyle}><ArrowLeft size={14} /></button>
-        <button className="hover-bright" onClick={() => embeddedBrowser.forward()} title={t.browserForward} style={navBtnStyle}><ArrowRight size={14} /></button>
-        <button className="hover-bright" onClick={() => embeddedBrowser.reload()} title={t.browserReload} style={navBtnStyle}><RotateCw size={13} /></button>
+        <button className="mg-icon-btn" onClick={() => embeddedBrowser.back()} title={t.browserBack} style={navBtnStyle}><ArrowLeft size={14} /></button>
+        <button className="mg-icon-btn" onClick={() => embeddedBrowser.forward()} title={t.browserForward} style={navBtnStyle}><ArrowRight size={14} /></button>
+        <button className="mg-icon-btn" onClick={() => embeddedBrowser.reload()} title={t.browserReload} style={navBtnStyle}><RotateCw size={13} /></button>
         <input
           value={addr}
           onChange={(e) => setAddr(e.target.value)}
@@ -271,16 +309,15 @@ const BrowserPanel: React.FC<{ lang?: Language }> = ({ lang = 'en' }) => {
           onKeyDown={(e) => { if (e.key === 'Enter') { submit(); (e.target as HTMLInputElement).blur(); } }}
           placeholder={t.browserSearchPlaceholder}
           dir={addr ? 'ltr' : (isFa ? 'rtl' : 'ltr')}
+          className="mg-search-box"
           style={{ flex: 1, minWidth: 0, background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', borderRadius: 8, color: 'var(--text-main)', fontSize: 12, padding: '5px 10px', outline: 'none' }}
         />
-        <button className="hover-bright" onClick={submit} title={t.browserGo} style={navBtnStyle}><Search size={13} /></button>
+        <button className="mg-icon-btn" onClick={submit} title={t.browserGo} style={navBtnStyle}><Search size={13} /></button>
       </div>
-      {}
-      {}
       <div ref={hostRef} style={{ flex: 1, position: 'relative', background: 'var(--bg-editor)', overflow: 'hidden', marginLeft: 6 }}>
         {!ready && !error && (
           <div dir={isFa ? 'rtl' : 'ltr'} style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10, background: 'var(--bg-topbar)', color: 'var(--text-dim)', fontSize: 12, textAlign: 'center', padding: 20 }}>
-            <Globe size={30} color="var(--accent-green)" />
+            <Globe size={30} color="var(--accent-green)" className="animate-pulse-slow" />
             <span style={{ fontWeight: 700, color: 'var(--text-main)' }}>{t.embeddedBrowserTitle}</span>
             <span style={{ fontSize: 11 }}>{t.embeddedBrowserLaunching}</span>
           </div>
@@ -298,7 +335,6 @@ const BrowserPanel: React.FC<{ lang?: Language }> = ({ lang = 'en' }) => {
     </div>
   );
 };
-
 
 type ChangeScope = 'all' | 'last' | 'pending';
 interface ChangeEditRef { id: number; file: string; added: number; deleted: number; }
@@ -380,10 +416,12 @@ const ChangesPanel: React.FC<{
   const [scope, setScope] = useState<ChangeScope>('all');
   const [scopeMenu, setScopeMenu] = useState(false);
   const [moreMenu, setMoreMenu] = useState(false);
+  const scopeMount = useAnimatedMount(scopeMenu, 170);
+  const moreMount = useAnimatedMount(moreMenu, 170);
   const [foldMode, setFoldMode] = useState<'auto' | 'open' | 'closed'>('auto');
   const [openFolds, setOpenFolds] = useState<Record<string, boolean>>({});
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
-  
+
   const [openFiles, setOpenFiles] = useState<Record<string, boolean>>({});
   const isFileOpen = (f: string) => Boolean(openFiles[f]);
   const toggleFile = (f: string) => setOpenFiles(prev => ({ ...prev, [f]: !prev[f] }));
@@ -421,8 +459,15 @@ const ChangesPanel: React.FC<{
       if (scopeRef.current && !scopeRef.current.contains(e.target as Node)) setScopeMenu(false);
       if (moreRef.current && !moreRef.current.contains(e.target as Node)) setMoreMenu(false);
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { setScopeMenu(false); setMoreMenu(false); }
+    };
     document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
   }, []);
 
   const totals = (list: ChangeEditRef[]) => list.reduce((acc, e) => ({ a: acc.a + e.added, d: acc.d + e.deleted }), { a: 0, d: 0 });
@@ -457,25 +502,25 @@ const ChangesPanel: React.FC<{
   const scopeIcon = (s: ChangeScope) =>
     s === 'all' ? <FileText size={12} /> : s === 'last' ? <Diff size={12} /> : <RotateCw size={12} />;
 
-  const scopeItem = (s: ChangeScope, label: string, t: { a: number; d: number }) => (
-    <div key={s} onClick={() => { setScope(s); setScopeMenu(false); }} className="hover-bright" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 6, cursor: 'pointer', fontSize: 12, color: 'var(--text-main)' }}>
+  const scopeItem = (s: ChangeScope, label: string, tot: { a: number; d: number }) => (
+    <div key={s} onClick={() => { setScope(s); setScopeMenu(false); }} className="dropdown-item" style={{ gap: 8, padding: '6px 8px' }}>
       <span style={{ color: 'var(--text-muted)', display: 'flex' }}>{scopeIcon(s)}</span>
       <span style={{ fontWeight: 600 }}>{label}</span>
-      <span style={{ marginLeft: 'auto', display: 'flex', gap: 5 }}>
-        <span className="code-font" style={{ fontSize: 10.5, color: 'var(--diff-add-text)' }}>+{t.a}</span>
-        {t.d > 0 && <span className="code-font" style={{ fontSize: 10.5, color: 'var(--diff-del-text)' }}>-{t.d}</span>}
-        {scope === s && <Check size={12} color="var(--accent-green)" />}
+      <span style={{ marginLeft: 'auto', display: 'flex', gap: 5, alignItems: 'center' }}>
+        <span className="code-font" style={{ fontSize: 10.5, color: 'var(--diff-add-text)' }}>+{tot.a}</span>
+        {tot.d > 0 && <span className="code-font" style={{ fontSize: 10.5, color: 'var(--diff-del-text)' }}>-{tot.d}</span>}
+        {scope === s && <span style={{ color: 'var(--accent-green)', display: 'inline-flex' }}><MotionCheckMark size={11} /></span>}
       </span>
     </div>
   );
 
-  const summaryRow = (label: string, count: number, t: { a: number; d: number }, target: ChangeScope) => (
+  const summaryRow = (label: string, count: number, tot: { a: number; d: number }, target: ChangeScope) => (
     <div key={label} onClick={() => setScope(target)} className="hover-bright" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', borderRadius: 8, cursor: 'pointer', fontSize: 12, color: 'var(--text-muted)' }}>
       <FileText size={13} color="var(--text-dim)" />
       <span style={{ fontWeight: 600, color: 'var(--text-main)' }}>{count} {label}</span>
       <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-        <span className="code-font" style={{ color: 'var(--diff-add-text)', fontSize: 11 }}>+{t.a}</span>
-        {t.d > 0 && <span className="code-font" style={{ color: 'var(--diff-del-text)', fontSize: 11 }}>-{t.d}</span>}
+        <span className="code-font" style={{ color: 'var(--diff-add-text)', fontSize: 11 }}>+{tot.a}</span>
+        {tot.d > 0 && <span className="code-font" style={{ color: 'var(--diff-del-text)', fontSize: 11 }}>-{tot.d}</span>}
       </span>
     </div>
   );
@@ -497,10 +542,12 @@ const ChangesPanel: React.FC<{
             <span style={{ maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 }}>{scopeLabels[scope]}</span>
             <span className="code-font" style={{ fontSize: 10.5, color: 'var(--diff-add-text)' }}>+{tScope.a}</span>
             {tScope.d > 0 && <span className="code-font" style={{ fontSize: 10.5, color: 'var(--diff-del-text)' }}>-{tScope.d}</span>}
-            <ChevronDown size={11} color="var(--text-dim)" />
+            <span className="mg-chevron-down" data-open={scopeMenu ? 'true' : 'false'}>
+              <ChevronDown size={11} color="var(--text-dim)" />
+            </span>
           </button>
-          {scopeMenu && (
-            <div dir={isFa ? 'rtl' : 'ltr'} style={{ ...menuBox, width: 230 }}>
+          {scopeMount.mounted && (
+            <div dir={isFa ? 'rtl' : 'ltr'} className="mg-popover" data-origin="top-start" data-state={scopeMount.visible ? 'open' : 'closed'} style={{ ...menuBox, width: 230 }}>
               {scopeItem('last', t.scopeLast, tLast)}
               {scopeItem('all', t.scopeAll, tAll)}
               {scopeItem('pending', t.scopePending, tPend)}
@@ -511,20 +558,20 @@ const ChangesPanel: React.FC<{
           <GitBranch size={11} /> main
         </span>
         <div style={{ position: 'relative' }} ref={moreRef}>
-          <button onClick={() => setMoreMenu(v => !v)} className="hover-bright" title={t.viewOptionsTip} style={{ background: 'transparent', border: 'none', color: 'var(--text-dim)', cursor: 'pointer', display: 'flex', padding: 4, borderRadius: 6 }}>
+          <button onClick={() => setMoreMenu(v => !v)} className="mg-icon-btn" title={t.viewOptionsTip} style={{ color: 'var(--text-dim)', padding: 4, borderRadius: 6 }}>
             <MoreHorizontal size={14} />
           </button>
-          {moreMenu && (
-            <div dir={isFa ? 'rtl' : 'ltr'} style={{ ...menuBox, width: 180 }}>
-              <div className="hover-bright" style={menuItem} onClick={() => { setFoldMode('open'); setMoreMenu(false); }}>{t.expandAllHunks}</div>
-              <div className="hover-bright" style={menuItem} onClick={() => { setFoldMode('closed'); setMoreMenu(false); }}>{t.collapseAllHunks}</div>
-              <div className="hover-bright" style={menuItem} onClick={() => { setFoldMode('auto'); setOpenFolds({}); setMoreMenu(false); }}>{t.autoFoldDefault}</div>
+          {moreMount.mounted && (
+            <div dir={isFa ? 'rtl' : 'ltr'} className="mg-popover" data-origin="top-start" data-state={moreMount.visible ? 'open' : 'closed'} style={{ ...menuBox, width: 185 }}>
+              <div className="dropdown-item" style={menuItem} onClick={() => { setFoldMode('open'); setMoreMenu(false); }}>{t.expandAllHunks}</div>
+              <div className="dropdown-item" style={menuItem} onClick={() => { setFoldMode('closed'); setMoreMenu(false); }}>{t.collapseAllHunks}</div>
+              <div className="dropdown-item" style={menuItem} onClick={() => { setFoldMode('auto'); setOpenFolds({}); setMoreMenu(false); }}>{t.autoFoldDefault}</div>
             </div>
           )}
         </div>
         <div style={{ flex: 1 }} />
         {pendingRefs.length > 0 && (
-          <button onClick={onRejectAll} style={{ background: 'transparent', border: '1px solid rgba(239,68,68,0.4)', color: 'var(--diff-del-text)', padding: '4px 10px', borderRadius: 7, cursor: 'pointer', fontSize: 11.5, fontWeight: 600, flexShrink: 0 }}>
+          <button onClick={onRejectAll} className="hover-bright" style={{ background: 'transparent', border: '1px solid rgba(239,68,68,0.4)', color: 'var(--diff-del-text)', padding: '4px 10px', borderRadius: 7, cursor: 'pointer', fontSize: 11.5, fontWeight: 600, flexShrink: 0 }}>
             {t.rejectAll}
           </button>
         )}
@@ -535,12 +582,13 @@ const ChangesPanel: React.FC<{
               onRevertEdits(ids);
               setSelectedFiles([]);
             }}
+            className="hover-bright mg-pop"
             style={{ background: '#ef4444', border: 'none', color: '#fff', padding: '4px 12px', borderRadius: 7, cursor: 'pointer', fontSize: 11.5, fontWeight: 700, flexShrink: 0 }}
           >
             {t.revertSelected(selectedFiles.length)}
           </button>
         ) : pendingRefs.length > 0 ? (
-          <button onClick={onApproveAll} style={{ background: 'var(--accent-green)', border: 'none', color: 'var(--on-accent)', padding: '4px 12px', borderRadius: 7, cursor: 'pointer', fontSize: 11.5, fontWeight: 700, flexShrink: 0 }}>
+          <button onClick={onApproveAll} className="mg-btn-primary" style={{ background: 'var(--accent-green)', border: 'none', color: 'var(--on-accent)', padding: '4px 12px', borderRadius: 7, cursor: 'pointer', fontSize: 11.5, fontWeight: 700, flexShrink: 0 }}>
             {t.approveAll}
           </button>
         ) : (
@@ -551,9 +599,8 @@ const ChangesPanel: React.FC<{
       </div>
 
       <div style={{ flex: 1, overflowY: 'auto' }}>
-        {}
         {pendingCommand && (
-          <div dir={isFa ? 'rtl' : 'ltr'} style={{
+          <div dir={isFa ? 'rtl' : 'ltr'} className="mg-card-in" style={{
             margin: '12px 10px',
             padding: '12px 14px',
             background: 'rgba(245, 158, 11, 0.08)',
@@ -584,6 +631,7 @@ const ChangesPanel: React.FC<{
             <div style={{ display: 'flex', gap: 8 }}>
               <button
                 onClick={onApproveCommand}
+                className="mg-btn-primary"
                 style={{
                   flex: 1,
                   background: 'var(--accent-green)',
@@ -604,6 +652,7 @@ const ChangesPanel: React.FC<{
               </button>
               <button
                 onClick={onRejectCommand}
+                className="hover-bright"
                 style={{
                   flex: 1,
                   background: 'transparent',
@@ -649,7 +698,9 @@ const ChangesPanel: React.FC<{
                   className="hover-bright"
                   style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', background: 'var(--bg-card)', position: 'sticky', top: 0, zIndex: 2, borderBottom: '1px solid var(--border-subtle)', cursor: 'pointer' }}
                 >
-                  {isOpen ? <ChevronDown size={12} style={{ color: 'var(--text-dim)', flexShrink: 0 }} /> : <ChevronRight size={12} style={{ color: 'var(--text-dim)', flexShrink: 0 }} />}
+                  <span dir="ltr" className="mg-chevron" data-open={isOpen ? 'true' : 'false'} style={{ color: 'var(--text-dim)', flexShrink: 0 }}>
+                    <ChevronRight size={12} />
+                  </span>
                   <span className="code-font" style={{ fontSize: 9.5, fontWeight: 700, color: 'var(--warn-text)', background: 'rgba(250,204,21,0.12)', border: '1px solid rgba(250,204,21,0.25)', borderRadius: 4, padding: '1px 4px', flexShrink: 0 }}>{extBadge(file)}</span>
                   <span className="code-font selectable-text" style={{ fontSize: 11.5, color: 'var(--text-main)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file}</span>
                   <span className="code-font" style={{ fontSize: 11, color: 'var(--diff-add-text)', flexShrink: 0 }}>+{added}</span>
@@ -657,7 +708,7 @@ const ChangesPanel: React.FC<{
                   <span style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
                     {scope !== 'pending' && (
                       <>
-                        <button title={t.revertFileTip} className="hover-bright" onClick={(e) => { e.stopPropagation(); onRevertEdits(ids); }} style={{ background: 'transparent', border: 'none', color: 'var(--text-dim)', cursor: 'pointer', display: 'flex', padding: 3, borderRadius: 5 }}>
+                        <button title={t.revertFileTip} className="mg-icon-btn" onClick={(e) => { e.stopPropagation(); onRevertEdits(ids); }} style={{ color: 'var(--text-dim)', padding: 3, borderRadius: 5 }}>
                           <RotateCcw size={12} />
                         </button>
                         <input
@@ -672,37 +723,40 @@ const ChangesPanel: React.FC<{
                     )}
                   </span>
                 </div>
-                {isOpen && edits.map(e => {
-                  const d = editDetails[e.id];
-                  if (!d) return <div key={e.id} style={{ padding: '6px 12px', fontSize: 11, color: 'var(--text-dim)' }}>{t.loadingDiff}</div>;
-                  const segs = buildSegments(numberDiff(d.diff), file, e.id);
-                  return (
-                    <div key={e.id} className="code-font selectable-text" style={{ fontSize: 11, lineHeight: 1.6 }}>
-                      {segs.map((seg, si) =>
-                        seg.type === 'fold' ? (
-                          isFoldOpen(seg.key) ? (
-                            <div key={seg.key}>{seg.items.map((it, ii) => lineRow(it, ii))}</div>
+                <CollapsibleBlock open={isOpen} durationMs={220}>
+                  {edits.map(e => {
+                    const d = editDetails[e.id];
+                    if (!d) return <div key={e.id} style={{ padding: '6px 12px', fontSize: 11, color: 'var(--text-dim)' }}>{t.loadingDiff}</div>;
+                    const segs = buildSegments(numberDiff(d.diff), file, e.id);
+                    return (
+                      <div key={e.id} className="code-font selectable-text" style={{ fontSize: 11, lineHeight: 1.6 }}>
+                        {segs.map((seg, si) =>
+                          seg.type === 'fold' ? (
+                            isFoldOpen(seg.key) ? (
+                              <div key={seg.key} className="mg-tab-pane-fade">{seg.items.map((it, ii) => lineRow(it, ii))}</div>
+                            ) : (
+                              <button
+                                key={seg.key}
+                                onClick={() => setOpenFolds(prev => ({ ...prev, [seg.key]: true }))}
+                                title={t.expandHiddenLinesTip}
+                                className="hover-bright"
+                                style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%', background: 'var(--bg-surface)', border: 'none', borderTop: '1px solid var(--border-subtle)', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-dim)', fontSize: 10.5, padding: '3px 10px', cursor: 'pointer' }}
+                              >
+                                <span style={{ display: 'flex', flexDirection: 'column', lineHeight: 0.7 }}>
+                                  <ChevronDown size={9} style={{ transform: 'rotate(180deg)' }} />
+                                  <ChevronDown size={9} />
+                                </span>
+                                <span>{t.unmodifiedLines(seg.count)}</span>
+                              </button>
+                            )
                           ) : (
-                            <button
-                              key={seg.key}
-                              onClick={() => setOpenFolds(prev => ({ ...prev, [seg.key]: true }))}
-                              title={t.expandHiddenLinesTip}
-                              style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%', background: 'var(--bg-surface)', border: 'none', borderTop: '1px solid var(--border-subtle)', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-dim)', fontSize: 10.5, padding: '3px 10px', cursor: 'pointer' }}
-                            >
-                              <span style={{ display: 'flex', flexDirection: 'column', lineHeight: 0.7 }}>
-                                <ChevronDown size={9} style={{ transform: 'rotate(180deg)' }} />
-                                <ChevronDown size={9} />
-                              </span>
-                              <span>{t.unmodifiedLines(seg.count)}</span>
-                            </button>
+                            <div key={si}>{seg.items.map((it, ii) => lineRow(it, ii))}</div>
                           )
-                        ) : (
-                          <div key={si}>{seg.items.map((it, ii) => lineRow(it, ii))}</div>
-                        )
-                      )}
-                    </div>
-                  );
-                })}
+                        )}
+                      </div>
+                    );
+                  })}
+                  </CollapsibleBlock>
               </div>
             );
           })
@@ -712,13 +766,11 @@ const ChangesPanel: React.FC<{
   );
 };
 
-
 function useCallbackSafe<T extends (...args: any[]) => any>(fn: T): T {
   const ref = useRef<T>(fn);
   ref.current = fn;
   return React.useCallback(((...args: any[]) => ref.current(...args)) as T, []);
 }
-
 
 interface TermLine { type: 'out' | 'err' | 'echo' | 'sys'; text?: string; cwd?: string; command?: string; }
 const termLineColor = (text: string): string => {
@@ -727,7 +779,7 @@ const termLineColor = (text: string): string => {
   if (/^d[-a-z]{2,}-/i.test(text)) return 'var(--term-dir)';
   return 'var(--text-main)';
 };
-const termIconBtn: React.CSSProperties = { background: 'transparent', border: 'none', color: 'var(--text-dim)', cursor: 'pointer', display: 'flex', padding: 4, borderRadius: 5 };
+const termIconBtn: React.CSSProperties = { color: 'var(--text-dim)', padding: 4, borderRadius: 5 };
 const TermPrompt: React.FC<{ cwd: string; command?: string; caret?: boolean }> = ({ cwd, command, caret }) => (
   <span>
     <span style={{ color: 'var(--term-prompt)', fontWeight: 600 }}>PS {cwd}&gt; </span>
@@ -789,8 +841,8 @@ const LiveTerminalPanel: React.FC<{
   };
   const handlePaste = (e: React.ClipboardEvent) => {
     e.preventDefault();
-    const t = e.clipboardData.getData('text').replace(/\r?\n/g, ' ');
-    setInput(p => p + t);
+    const txt = e.clipboardData.getData('text').replace(/\r?\n/g, ' ');
+    setInput(p => p + txt);
   };
   return (
     <div
@@ -803,8 +855,8 @@ const LiveTerminalPanel: React.FC<{
           <span className="code-font" dir="ltr" style={{ color: 'var(--text-dim)', fontWeight: 400, maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cwd}</span>
         </span>
         <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-          <button className="hover-bright" title={t.clearTerminalTip} onClick={(e) => { e.stopPropagation(); onInput('cls'); focusTerminal(); }} style={termIconBtn}><Trash2 size={12} /></button>
-          <button className="hover-bright" title={t.restartShellTip} onClick={(e) => { e.stopPropagation(); onRestart(); focusTerminal(); }} style={termIconBtn}><RotateCw size={12} /></button>
+          <button className="mg-icon-btn" title={t.clearTerminalTip} onClick={(e) => { e.stopPropagation(); onInput('cls'); focusTerminal(); }} style={termIconBtn}><Trash2 size={12} /></button>
+          <button className="mg-icon-btn" title={t.restartShellTip} onClick={(e) => { e.stopPropagation(); onRestart(); focusTerminal(); }} style={termIconBtn}><RotateCw size={12} /></button>
         </span>
       </div>
       <div
@@ -828,33 +880,59 @@ const LiveTerminalPanel: React.FC<{
 };
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
-  tab, openTabs = [], onSelectTab, onCloseTab, onAddTab,
+  tab, suspended = false, openTabs = [], onSelectTab, onCloseTab, onAddTab,
   pendingPatches, editDetails = {}, onRequestEditsIds, messages, revertedIds, onRevertEdits, fileTree, selectedFileName, selectedFileContent,
   onClose, onApprovePatch, onRejectPatch, onOpenFile,
   pendingCommand, onApproveCommand, onRejectCommand, lang = 'en',
   termLines, termCwd, onTerminalInput, onTerminalInterrupt, onTerminalRestart
 }) => {
   const [width, setWidth] = useState(440);
+  const [isResizing, setIsResizing] = useState(false);
+  const isOpen = Boolean(tab) && !suspended;
+  const { mounted, visible } = useAnimatedMount(isOpen, 240);
   const [addMenuPos, setAddMenuPos] = useState<{ top: number; left: number } | null>(null);
+  const lastMenuPosRef = useRef<{ top: number; left: number }>({ top: 46, left: 200 });
+  if (addMenuPos) lastMenuPosRef.current = addMenuPos;
+
   const plusBtnRef = useRef<HTMLButtonElement>(null);
+  const prevOpenRef = useRef(isOpen);
+  const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const t = translations[lang] || translations.en;
   const panelTabs = getPanelTabs(t);
 
-  
-  
-  
-  
-  
+  const suspendBrowserDuringDrawerMotion = () => {
+    if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+    embeddedBrowser.beginResize();
+    resizeTimerRef.current = setTimeout(() => {
+      embeddedBrowser.endResize();
+      window.dispatchEvent(new Event('resize'));
+    }, 270);
+  };
+
+  useEffect(() => {
+    if (isOpen && !prevOpenRef.current) {
+      suspendBrowserDuringDrawerMotion();
+    }
+    prevOpenRef.current = isOpen;
+  }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+    };
+  }, []);
+
   useEffect(() => {
     if (addMenuPos) {
-      embeddedBrowser.beginResize(); 
-    } else {
-      embeddedBrowser.endResize();
-      window.dispatchEvent(new Event('resize')); 
+      embeddedBrowser.beginResize();
+      return;
     }
+    const timer = setTimeout(() => {
+      embeddedBrowser.endResize();
+      window.dispatchEvent(new Event('resize'));
+    }, 185);
+    return () => clearTimeout(timer);
   }, [addMenuPos]);
-
-  
 
   useEffect(() => {
     if (tab === 'changes' && pendingPatches.length && onRequestEditsIds) {
@@ -863,9 +941,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     }
   }, [tab, pendingPatches, editDetails, onRequestEditsIds]);
 
-  
   const startDrag = (e: React.MouseEvent) => {
     e.preventDefault();
+    setIsResizing(true);
     embeddedBrowser.beginResize();
     const onMove = (ev: MouseEvent) => {
       const w = window.innerWidth - ev.clientX;
@@ -874,152 +952,153 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     const onUp = () => {
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
+      setIsResizing(false);
       embeddedBrowser.endResize();
-      window.dispatchEvent(new Event('resize')); 
+      window.dispatchEvent(new Event('resize'));
     };
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
   };
 
-  
-  
-  
-  
   useEffect(() => {
-    if (tab !== 'browser') {
+    if (tab !== 'browser' || !isOpen) {
       embeddedBrowser.hide();
     }
     return () => {
-      // Always hide the native webview on unmount so it never floats over the UI
       embeddedBrowser.hide();
     };
-  }, [tab]);
+  }, [tab, isOpen]);
 
-  if (!tab) return null;
-  const tabs: PanelKey[] = openTabs.includes(tab) ? openTabs : [...openTabs, tab];
+  if (!mounted) return null;
+  const currentTab = tab || (openTabs[openTabs.length - 1] ?? 'browser');
+  const tabs: PanelKey[] = tab && !openTabs.includes(tab) ? [...openTabs, tab] : openTabs.length ? openTabs : [currentTab];
 
   return (
-    <aside style={{
-      width,
-      minWidth: width,
-      borderLeft: '1px solid var(--border-subtle)',
-      background: 'var(--bg-topbar)',
-      display: 'flex',
-      flexDirection: 'column',
-      overflow: 'hidden',
-      position: 'relative'
-    }}>
-      <div onMouseDown={startDrag} title={t.dragToResize} style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, cursor: 'col-resize', zIndex: 10 }} />
+    <aside
+      className={`mg-drawer-right ${isResizing ? 'is-resizing' : ''}`}
+      data-state={visible ? 'open' : 'closed'}
+      aria-hidden={!visible}
+      style={{
+        width: visible ? width : 0,
+        minWidth: visible ? width : 0,
+        opacity: visible ? 1 : 0,
+        borderLeft: visible ? '1px solid var(--border-subtle)' : '0px solid transparent',
+        background: 'var(--bg-topbar)',
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        position: 'relative'
+      }}
+    >
+      <div className="mg-drawer-right-inner" style={{ width, minWidth: width }}>
+        <div onMouseDown={startDrag} title={t.dragToResize} className="mg-resize-handle" style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, cursor: 'col-resize', zIndex: 10 }} />
 
-      {}
-      <div style={{ height: 40, borderBottom: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px 0 10px', flexShrink: 0, gap: 6 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 2, flex: 1, minWidth: 0, overflow: 'hidden' }}>
-          {tabs.map(k => {
-            const def = panelTabs.find(p => p.key === k)!;
-            const active = k === tab;
-            return (
-              <div
-                key={k}
-                onClick={() => onSelectTab(k)}
-                className="hover-bright"
-                style={{
-                  display: 'flex', alignItems: 'center', gap: 6,
-                  padding: '4px 8px', borderRadius: 7, cursor: 'pointer',
-                  fontSize: 11.5, fontWeight: active ? 700 : 500,
-                  color: active ? 'var(--text-main)' : 'var(--text-muted)',
-                  background: active ? 'var(--bg-surface-hover)' : 'transparent',
-                  border: `1px solid ${active ? 'var(--border-subtle)' : 'transparent'}`,
-                  flexShrink: 0, maxWidth: 150
-                }}
-              >
-                {def.icon}
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{def.label}</span>
-                <span
-                  onClick={(e) => { e.stopPropagation(); onCloseTab(k); }}
-                  title={t.closeTabTip}
-                  style={{ cursor: 'pointer', color: 'var(--text-dim)', fontSize: 10, padding: '1px 2px', display: 'flex', flexShrink: 0 }}
-                >✕</span>
-              </div>
-            );
-          })}
-          <button
-            ref={plusBtnRef}
-            onClick={(e) => {
-              const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-              setAddMenuPos(cur => (cur ? null : { top: r.bottom + 6, left: Math.max(8, Math.min(r.left - 4, window.innerWidth - 292)) }));
-            }}
-            title={t.openPanelMenuTip}
-            className="hover-bright"
-            style={{
-              background: addMenuPos ? 'var(--bg-surface-hover)' : 'transparent',
-              border: 'none',
-              color: addMenuPos ? 'var(--text-main)' : 'var(--text-dim)',
-              cursor: 'pointer', display: 'flex', padding: 4, borderRadius: 6, flexShrink: 0
-            }}
-          >
-            <Plus size={13} />
-          </button>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-          <button
-            onClick={() => setWidth(w => w > 500 ? 440 : Math.round(window.innerWidth * 0.62))}
-            title={width > 500 ? t.restorePanelWidthTip : t.expandPanelTip}
-            className="hover-bright"
-            style={{ background: 'transparent', border: 'none', color: 'var(--text-dim)', cursor: 'pointer', display: 'flex', padding: 2 }}
-          >
-            {width > 500 ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-          </button>
-          <button onClick={onClose} title={t.collapsePanelTip} className="hover-bright" style={{ background: 'transparent', border: 'none', color: 'var(--accent-green)', cursor: 'pointer', display: 'flex', padding: 2 }}>
-            <PanelRight size={13} />
-          </button>
-        </div>
-      </div>
-
-      <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
-        {tab === 'changes' && (
-          <ChangesPanel
-            messages={messages}
-            pendingPatches={pendingPatches}
-            editDetails={editDetails}
-            onRequestEditsIds={onRequestEditsIds}
-            revertedIds={revertedIds}
-            onRevertEdits={onRevertEdits}
-            onApproveAll={onApprovePatch}
-            onRejectAll={onRejectPatch}
-            pendingCommand={pendingCommand}
-            onApproveCommand={onApproveCommand}
-            onRejectCommand={onRejectCommand}
-            lang={lang}
-          />
-        )}
-        {tab === 'browser' && <BrowserPanel lang={lang} />}
-        {tab === 'terminal' && (
-          <LiveTerminalPanel lines={termLines} cwd={termCwd} onInput={onTerminalInput} onInterrupt={onTerminalInterrupt} onRestart={onTerminalRestart} lang={lang} />
-        )}
-        {tab === 'files' && (
-          <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
-            <div style={{ width: 190, minWidth: 190, borderRight: '1px solid var(--border-subtle)', overflowY: 'auto', padding: '6px 4px' }}>
-              {fileTree.map(n => (
-                <FileTreeNode key={n.relPath} node={n} depth={0} selected={selectedFileName} onOpen={onOpenFile} />
-              ))}
-            </div>
-            <div style={{ flex: 1 }}>
-              <Editor
-                height="100%"
-                theme="vs-dark"
-                path={selectedFileName}
-                language={getFileLanguage(selectedFileName)}
-                value={selectedFileContent || t.clickFileToInspect}
-                options={{ readOnly: true, minimap: { enabled: false }, fontSize: 12, fontFamily: "'JetBrains Mono', Consolas, monospace", scrollBeyondLastLine: false, automaticLayout: true }}
-              />
-            </div>
+        <div style={{ height: 40, borderBottom: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px 0 10px', flexShrink: 0, gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 2, flex: 1, minWidth: 0, overflow: 'hidden' }}>
+            {tabs.map(k => {
+              const def = panelTabs.find(p => p.key === k)!;
+              const active = k === tab;
+              return (
+                <div
+                  key={k}
+                  onClick={() => onSelectTab(k)}
+                  className="mg-tab-pill"
+                  data-active={active ? 'true' : 'false'}
+                  style={{ color: active ? 'var(--text-main)' : 'var(--text-muted)' }}
+                >
+                  {def.icon}
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{def.label}</span>
+                  <span
+                    onClick={(e) => { e.stopPropagation(); onCloseTab(k); }}
+                    title={t.closeTabTip}
+                    className="mg-icon-btn"
+                    style={{ color: 'var(--text-dim)', fontSize: 10, padding: '1px 3px', flexShrink: 0 }}
+                  >✕</span>
+                </div>
+              );
+            })}
+            <button
+              ref={plusBtnRef}
+              onClick={(e) => {
+                const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                setAddMenuPos(cur => (cur ? null : { top: r.bottom + 6, left: Math.max(8, Math.min(r.left - 4, window.innerWidth - 292)) }));
+              }}
+              title={t.openPanelMenuTip}
+              className="mg-plus-btn"
+              data-open={Boolean(addMenuPos) ? 'true' : 'false'}
+              style={{
+                background: addMenuPos ? 'var(--bg-surface-hover)' : 'transparent',
+                border: 'none',
+                color: addMenuPos ? 'var(--text-main)' : 'var(--text-dim)',
+                cursor: 'pointer', display: 'flex', padding: 4, borderRadius: 6, flexShrink: 0
+              }}
+            >
+              <Plus size={13} />
+            </button>
           </div>
-        )}
-      </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+            <button
+              onClick={() => {
+                suspendBrowserDuringDrawerMotion();
+                setWidth(w => w > 500 ? 440 : Math.round(window.innerWidth * 0.62));
+              }}
+              title={width > 500 ? t.restorePanelWidthTip : t.expandPanelTip}
+              className="mg-icon-btn"
+              style={{ color: 'var(--text-dim)', padding: 4 }}
+            >
+              {width > 500 ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
+            <button onClick={onClose} title={t.collapsePanelTip} className="mg-icon-btn" style={{ color: 'var(--accent-green)', padding: 4 }}>
+              <PanelRight size={13} />
+            </button>
+          </div>
+        </div>
 
-      {addMenuPos && (
+        <div className={currentTab === 'browser' ? 'mg-tab-pane-fade' : 'mg-tab-pane'} key={currentTab} style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          {currentTab === 'changes' && (
+            <ChangesPanel
+              messages={messages}
+              pendingPatches={pendingPatches}
+              editDetails={editDetails}
+              onRequestEditsIds={onRequestEditsIds}
+              revertedIds={revertedIds}
+              onRevertEdits={onRevertEdits}
+              onApproveAll={onApprovePatch}
+              onRejectAll={onRejectPatch}
+              pendingCommand={pendingCommand}
+              onApproveCommand={onApproveCommand}
+              onRejectCommand={onRejectCommand}
+              lang={lang}
+            />
+          )}
+          {currentTab === 'browser' && <BrowserPanel active={isOpen && tab === 'browser'} lang={lang} />}
+          {currentTab === 'terminal' && (
+            <LiveTerminalPanel lines={termLines} cwd={termCwd} onInput={onTerminalInput} onInterrupt={onTerminalInterrupt} onRestart={onTerminalRestart} lang={lang} />
+          )}
+          {currentTab === 'files' && (
+            <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
+              <div style={{ width: 190, minWidth: 190, borderRight: '1px solid var(--border-subtle)', overflowY: 'auto', padding: '6px 4px' }}>
+                {fileTree.map(n => (
+                  <FileTreeNode key={n.relPath} node={n} depth={0} selected={selectedFileName} onOpen={onOpenFile} />
+                ))}
+              </div>
+              <div style={{ flex: 1 }}>
+                <Editor
+                  height="100%"
+                  theme="vs-dark"
+                  path={selectedFileName}
+                  language={getFileLanguage(selectedFileName)}
+                  value={selectedFileContent || t.clickFileToInspect}
+                  options={{ readOnly: true, minimap: { enabled: false }, fontSize: 12, fontFamily: "'JetBrains Mono', Consolas, monospace", scrollBeyondLastLine: false, automaticLayout: true }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
         <PanelAddMenu
-          pos={addMenuPos}
+          open={Boolean(addMenuPos)}
+          pos={addMenuPos || lastMenuPosRef.current}
           anchorRef={plusBtnRef}
           openTabs={openTabs}
           fileTree={fileTree}
@@ -1029,7 +1108,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           onClose={() => setAddMenuPos(null)}
           lang={lang}
         />
-      )}
+      </div>
     </aside>
   );
 };

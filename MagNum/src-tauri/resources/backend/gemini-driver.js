@@ -19,7 +19,8 @@ const GEMINI_MSG = {
     preparing: 'Gemini is preparing response...',
     errorPrefix: (e) => `Gemini error: ${e}`,
     timeout: 'Gemini response timed out before completion. Please re-send your prompt.',
-    mediaRejected: 'Gemini rejected the attached file.'
+    mediaRejected: 'Gemini rejected the attached file.',
+    skippingPreference: 'Gemini asked to choose a response — clicking Skip automatically...'
   },
   fa: {
     closed: 'اتصال با \u200FGemini\u200F قطع شده است. لطفاً دوباره متصل شوید.',
@@ -30,7 +31,8 @@ const GEMINI_MSG = {
     preparing: '\u200FGemini\u200F در حال آماده‌سازی پاسخ است...',
     errorPrefix: (e) => `خطای \u200FGemini\u200F: \u200F${e}\u200F`,
     timeout: 'زمان انتظار برای دریافت پاسخ \u200FGemini\u200F به پایان رسید. لطفاً پیام خود را دوباره بفرستید.',
-    mediaRejected: 'فایل پیوست‌شده توسط \u200FGemini\u200F پذیرفته نشد.'
+    mediaRejected: 'فایل پیوست‌شده توسط \u200FGemini\u200F پذیرفته نشد.',
+    skippingPreference: '\u200FGemini\u200F دو خروجی نمایش داد — در حال زدن خودکار گزینه \u200FSkip\u200F...'
   }
 };
 
@@ -112,12 +114,15 @@ class GeminiDriver {
   async humanClick(target) {
     if (!this.page || this.page.isClosed()) return false;
     try {
-      let box = null;
+      let loc = null;
       if (typeof target === 'string') {
-        box = await this.page.locator(target).last().boundingBox({ timeout: 2000 }).catch(() => null);
+        loc = this.page.locator(target).last();
       } else if (target && typeof target.boundingBox === 'function') {
-        box = await target.boundingBox({ timeout: 2000 }).catch(() => null);
+        loc = target;
       }
+      if (!loc) return false;
+      await loc.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
+      const box = await loc.boundingBox({ timeout: 2000 }).catch(() => null);
       if (!box || box.width <= 0 || box.height <= 0) return false;
       const clickX = box.x + box.width * (0.3 + Math.random() * 0.4);
       const clickY = box.y + box.height * (0.3 + Math.random() * 0.4);
@@ -131,7 +136,112 @@ class GeminiDriver {
       return false;
     }
   }
-  
+
+  async clickSkipPreference() {
+    if (!this.page || this.page.isClosed()) return false;
+    try {
+      const tagged = await this.page.evaluate(() => {
+        document.querySelectorAll('[data-magnum-ais-skip]').forEach(el => el.removeAttribute('data-magnum-ais-skip'));
+        const isShown = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          if (!r || r.width < 10 || r.height < 10) return false;
+          if (r.right <= 0 || r.left < 0 || r.bottom <= 0) return false;
+          const st = window.getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0;
+        };
+        const isEnabled = (el) =>
+          !el.disabled && !el.hasAttribute('disabled') && el.getAttribute('aria-disabled') !== 'true';
+        const inExcluded = (el) =>
+          !!el.closest('ms-navbar-v2, ms-right-side-panel, ms-prompt-box, ms-code-block, pre, code, ms-cmark-node, .skip-content, .cdk-visually-hidden');
+
+        const hasPreferHeading = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, div, span')).some(el => {
+          if (el.children.length > 0 || inExcluded(el) || !isShown(el)) return false;
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          return /^which response do you prefer\??$/i.test(txt);
+        });
+
+        const candidates = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
+          if (inExcluded(b) || !isShown(b) || !isEnabled(b)) return false;
+          const txt = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+          const aria = (b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          const testId = (b.getAttribute('data-test-id') || '');
+          return /^(skip|رد کردن)$/i.test(txt) || /^skip\b.*prefer/i.test(aria) || /skip/i.test(testId);
+        });
+
+        const skipBtn = candidates.find(b => {
+          if (hasPreferHeading) return true;
+          let p = b.parentElement;
+          for (let i = 0; i < 6 && p && p !== document.body; i++) {
+            const hasSubmit = Array.from(p.querySelectorAll('button, [role="button"]')).some(ob =>
+              ob !== b && /^(submit|ارسال)$/i.test((ob.innerText || ob.textContent || '').replace(/\s+/g, ' ').trim())
+            );
+            if (hasSubmit) return true;
+            p = p.parentElement;
+          }
+          return false;
+        });
+
+        if (!skipBtn) return false;
+        skipBtn.scrollIntoView({ block: 'center', inline: 'nearest' });
+        skipBtn.setAttribute('data-magnum-ais-skip', '1');
+        return true;
+      }).catch(() => false);
+
+      if (!tagged) return false;
+      await this.page.waitForTimeout(120);
+
+      const skipLoc = this.page.locator('[data-magnum-ais-skip="1"]').first();
+      let clicked = await this.humanClick(skipLoc);
+      if (!clicked) {
+        clicked = await skipLoc.click({ timeout: 1500, force: true }).then(() => true).catch(() => false);
+      }
+      if (!clicked) {
+        clicked = await this.page.evaluate(() => {
+          const el = document.querySelector('[data-magnum-ais-skip="1"]');
+          if (el) { el.click(); return true; }
+          return false;
+        }).catch(() => false);
+      }
+
+      if (clicked) {
+        await this.page.waitForTimeout(350);
+        const stillThere = await this.extractLiveState().then(s => Boolean(s && s.hasPreferencePrompt)).catch(() => false);
+        if (stillThere) {
+          await this.page.evaluate(() => {
+            const el = document.querySelector('[data-magnum-ais-skip="1"]');
+            if (el) el.click();
+          }).catch(() => {});
+        }
+      }
+
+      await this.page.evaluate(() => {
+        document.querySelectorAll('[data-magnum-ais-skip]').forEach(el => el.removeAttribute('data-magnum-ais-skip'));
+      }).catch(() => {});
+
+      if (clicked) {
+        const deadline = Date.now() + 2500;
+        while (Date.now() < deadline) {
+          if (this.isAborted || this.page.isClosed()) break;
+          const st = await this.extractLiveState();
+          if (!st || !st.hasPreferencePrompt) break;
+          await this.page.waitForTimeout(150);
+        }
+      }
+      return clicked;
+    } catch {
+      return false;
+    }
+  }
+
+  async dismissPreferenceIfPresent() {
+    const st = await this.extractLiveState();
+    if (st && st.hasPreferencePrompt && st.skipButtonReady) {
+      console.log('⏭️ Dismissing pending Gemini A/B preference prompt before sending...');
+      await this.clickSkipPreference();
+    }
+  }
+
   async setThinkingLevel(level = MAGNUM_THINKING_LEVEL) {
     if (!this.page || this.page.isClosed()) return false;
     const wanted = String(level).toLowerCase();
@@ -347,7 +457,7 @@ class GeminiDriver {
       await this.page.goto(AI_STUDIO_NEW_CHAT, { waitUntil: 'domcontentloaded', timeout: 20000 });
       await this.page.waitForTimeout(1200);
     }
-    
+    await this.dismissPreferenceIfPresent();
     await this.ensureModel(AI_STUDIO_MODEL);
     if (options.thinkingLevel) {
       await this.setThinkingLevel(options.thinkingLevel);
@@ -432,17 +542,37 @@ class GeminiDriver {
         if (finishedMarker && !stoppable && !legacyStop) stopVisible = false;
 
         // 4) Body text ONLY from the last model turn
+        const wrapCodeFence = (raw, lang = 'json') => {
+          const s = (raw || '').trim();
+          const maxRun = (s.match(/`+/g) || []).reduce((m, r) => Math.max(m, r.length), 2);
+          const fence = '`'.repeat(Math.max(3, maxRun + 1));
+          return fence + lang + '\n' + s + '\n' + fence;
+        };
+
         let bodyText = '';
         if (lastTurn) {
           const pres = Array.from(lastTurn.querySelectorAll('ms-code-block pre, pre'))
-            .filter(p => norm(p.innerText || p.textContent || '').length > 0);
+            .map(p => norm(p.innerText || p.textContent || ''))
+            .filter(t => t.length > 0);
+          const actionPre = [...pres].reverse().find(t => /["«“]action["»”]\s*:/i.test(t));
           const isThoughtTurn = lastTurn.classList.contains('thought-activity-host');
-          if (pres.length) {
-            bodyText = norm(pres[pres.length - 1].innerText || pres[pres.length - 1].textContent || '');
+          if (actionPre) {
+            bodyText = wrapCodeFence(actionPre, 'json');
           } else if (!isThoughtTurn) {
             const clone = lastTurn.cloneNode(true);
-            clone.querySelectorAll('.author-label, .actions-container, .turn-footer, button, .timestamp, .model-run-time-pill, ms-thoughts, [class*="thought"]').forEach(n => n.remove());
-            bodyText = norm(clone.innerText || clone.textContent || '');
+            clone.querySelectorAll('.author-label, .actions-container, .turn-footer, button, .timestamp, .model-run-time-pill, ms-thoughts, [class*="thought"], .code-block-decoration').forEach(n => n.remove());
+            clone.querySelectorAll('br').forEach(br => br.replaceWith(document.createTextNode('\n')));
+            clone.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, blockquote, tr').forEach(b => {
+              b.appendChild(document.createTextNode('\n'));
+            });
+            const fullText = norm(clone.innerText || clone.textContent || '');
+            if (/["«“]action["»”]\s*:/i.test(fullText) || !pres.length) {
+              bodyText = fullText;
+            } else {
+              bodyText = wrapCodeFence(pres[pres.length - 1], 'json');
+            }
+          } else if (pres.length) {
+            bodyText = wrapCodeFence(pres[pres.length - 1], 'json');
           }
         }
 
@@ -464,7 +594,51 @@ class GeminiDriver {
           BANNER_RATE_RE.test(errorText) ||
           (!isActionOrCode && bodyText.length > 0 && bodyText.length <= 350 && PLAIN_TURN_RATE_RE.test(bodyText));
 
-        return { bodyText, turnIds, turnCount: modelTurns.length, lastTurnId, stopVisible, finishedMarker, rateLimit, errorText };
+        // 4.5) A/B preference prompt ("Which response do you prefer?" + Skip / Submit)
+        const isShownPref = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          if (!r || r.width < 10 || r.height < 10) return false;
+          if (r.right <= 0 || r.left < 0 || r.bottom <= 0) return false;
+          const st = window.getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0;
+        };
+        const isEnabledPref = (el) =>
+          !el.disabled && !el.hasAttribute('disabled') && el.getAttribute('aria-disabled') !== 'true';
+        const inExcludedPref = (el) =>
+          !!el.closest('ms-navbar-v2, ms-right-side-panel, ms-prompt-box, ms-code-block, pre, code, ms-cmark-node, .skip-content, .cdk-visually-hidden');
+
+        const hasPreferHeading = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, div, span')).some(el => {
+          if (el.children.length > 0 || inExcludedPref(el) || !isShownPref(el)) return false;
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          return /^which response do you prefer\??$/i.test(txt);
+        });
+
+        const skipCandidates = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
+          if (inExcludedPref(b) || !isShownPref(b)) return false;
+          const txt = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+          const aria = (b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          const testId = (b.getAttribute('data-test-id') || '');
+          return /^(skip|رد کردن)$/i.test(txt) || /^skip\b.*prefer/i.test(aria) || /skip/i.test(testId);
+        });
+
+        const skipBtn = skipCandidates.find(b => {
+          if (hasPreferHeading) return true;
+          let p = b.parentElement;
+          for (let i = 0; i < 6 && p && p !== document.body; i++) {
+            const hasSubmit = Array.from(p.querySelectorAll('button, [role="button"]')).some(ob =>
+              ob !== b && /^(submit|ارسال)$/i.test((ob.innerText || ob.textContent || '').replace(/\s+/g, ' ').trim())
+            );
+            if (hasSubmit) return true;
+            p = p.parentElement;
+          }
+          return false;
+        }) || null;
+
+        const hasPreferencePrompt = Boolean(hasPreferHeading || skipBtn);
+        const skipButtonReady = Boolean(skipBtn && isEnabledPref(skipBtn));
+
+        return { bodyText, turnIds, turnCount: modelTurns.length, lastTurnId, stopVisible, finishedMarker, hasPreferencePrompt, skipButtonReady, rateLimit, errorText };
       });
     } catch {
       return null;
@@ -476,6 +650,7 @@ class GeminiDriver {
     const baseIds = new Set(baseline.ids || []);
     let lastLen = -1, stable = 0, loops = 0, emptyNew = 0;
     let sawRunning = false, sawNewTurn = false, lastEmitted = '';
+    let preferSkipWaitTicks = 0, skipAttempts = 0;
 
     while (true) {
       if (this.isAborted) throw new Error(this.t('cancelled'));
@@ -486,6 +661,36 @@ class GeminiDriver {
       const state = await this.extractLiveState();
       if (!state) continue;
       if (state.rateLimit) { const e = new Error('GEMINI_RATE_LIMIT'); e.code = 'GEMINI_RATE_LIMIT'; throw e; }
+
+      if (state.hasPreferencePrompt) {
+        if (state.stopVisible && preferSkipWaitTicks < 30) {
+          preferSkipWaitTicks++;
+          sawRunning = true;
+          stable = 0;
+          if (typeof onStatus === 'function') onStatus(this.t('thinking'));
+          continue;
+        }
+        if (state.skipButtonReady && skipAttempts < 5) {
+          skipAttempts++;
+          preferSkipWaitTicks = 0;
+          console.log(`⏭️ Gemini A/B preference ("Which response do you prefer?") detected — clicking Skip (attempt ${skipAttempts})...`);
+          if (typeof onStatus === 'function') onStatus(this.t('skippingPreference'));
+          const skipped = await this.clickSkipPreference();
+          if (skipped) {
+            lastLen = -1;
+            stable = 0;
+            emptyNew = 0;
+            lastEmitted = '';
+            sawNewTurn = false;
+            sawRunning = true;
+            loops = 0;
+            continue;
+          }
+        }
+        if (typeof onStatus === 'function') onStatus(this.t('skippingPreference'));
+        continue;
+      }
+      preferSkipWaitTicks = 0;
 
       const running = state.stopVisible;
       if (running) sawRunning = true;
@@ -537,7 +742,7 @@ class GeminiDriver {
         if (stable >= need) {
           await this.page.waitForTimeout(500);
           const verify = await this.extractLiveState();
-          if (verify && !verify.stopVisible && (verify.bodyText || '') === text &&
+          if (verify && !verify.stopVisible && !verify.hasPreferencePrompt && (verify.bodyText || '') === text &&
             (!state.lastTurnId || verify.lastTurnId === state.lastTurnId)) {
             console.log('✅ AI Studio response finished and verified (turn-id baseline).');
             return text;
@@ -648,8 +853,46 @@ class GeminiDriver {
   async startNewChat() {
     if (!this.page || this.page.isClosed()) return false;
     try {
+      this._baseline = null;
+      const alreadyClean = await this.page.evaluate(() => {
+        const onNew = /\/prompts\/new_chat\b/i.test(location.pathname);
+        const hasTurns = document.querySelectorAll('ms-chat-turn').length > 0;
+        const ta = document.querySelector('ms-prompt-box textarea, textarea[placeholder*="Start typing"]');
+        const hasText = ta ? ((ta.value || '').trim().length > 0) : false;
+        const hasMedia = document.querySelectorAll('.prompt-media-item-container, [data-test-id="prompt-media-container"]').length > 0;
+        return onNew && !hasTurns && !hasText && !hasMedia;
+      }).catch(() => false);
+      if (alreadyClean) return true;
+
+      const clickedClear = await this.page.evaluate(() => {
+        const btns = Array.from(document.querySelectorAll('button[data-test-clear="outside"], button[aria-label="New chat"]'));
+        const btn = btns.find(b => {
+          const r = b.getBoundingClientRect();
+          return r && r.width > 0 && r.height > 0 && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+        });
+        if (btn) { btn.click(); return true; }
+        return false;
+      }).catch(() => false);
+
+      if (clickedClear) {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          if (this.page.isClosed()) return false;
+          const clean = await this.page.evaluate(() => {
+            const hasTurns = document.querySelectorAll('ms-chat-turn').length > 0;
+            const hasInput = !!document.querySelector('ms-prompt-box textarea, textarea[placeholder*="Start typing"], div[contenteditable="true"][role="textbox"]');
+            return !hasTurns && hasInput;
+          }).catch(() => false);
+          if (clean) {
+            this._baseline = null;
+            return true;
+          }
+          await this.page.waitForTimeout(80);
+        }
+      }
+
       await this.page.goto(AI_STUDIO_NEW_CHAT, { waitUntil: 'domcontentloaded', timeout: 20000 });
-      await this.page.waitForTimeout(1200);
+      await this.page.waitForSelector('ms-prompt-box textarea, textarea[placeholder*="Start typing"], textarea', { timeout: 8000 }).catch(() => {});
       this._baseline = null;
       return true;
     } catch (e) {

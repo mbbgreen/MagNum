@@ -129,6 +129,10 @@ const [networkRetry, setNetworkRetry] = useState<{ attempt: number; max: number 
   const browsePending = useRef(new Map<string, (d: any) => void>());
   const selectedFileNameRef = useRef(selectedFileName);
 const currentSessionIdRef = useRef<string | null>(currentSessionId);
+ const ignoredSessionIdsRef = useRef<Set<string>>(new Set());
+ const pendingResetCountRef = useRef(0);
+ const actedAfterResetRef = useRef(false);
+ const authConnRef = useRef<{ port: number; token: string }>({ port: 5454, token: '' });
 
   useEffect(() => {
     selectedFileNameRef.current = selectedFileName;
@@ -163,7 +167,8 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
         port = await getBackendPort();
         embeddedBrowser.setPort(port);
         wsToken = await getWsToken(port);
-      } catch (err) {
+        authConnRef.current = { port, token: wsToken };
+        } catch (err) {
         console.error('[ws] Could not get token/port:', err);
       }
       connect();
@@ -215,27 +220,45 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             break;
           case 'sessions_list':
             setSessions(data.sessions || []);
-            if (data.currentSessionId) setCurrentSessionId(data.currentSessionId);
+            if (data.currentSessionId && !ignoredSessionIdsRef.current.has(data.currentSessionId)) {
+              currentSessionIdRef.current = data.currentSessionId;
+              setCurrentSessionId(data.currentSessionId);
+            }
             break;
-          case 'chat_reset':
-            setMessages([]);
-            setStreamingState(null);
-            setIsRunning(false);
-            setCurrentSessionId(null);
+          case 'chat_reset': {
             setSessions(data.sessions || []);
-            setAgentStatus('');
-            setNetworkRetry(null);
-            setCaptchaRequired(null);
-            setPatchHistory([]);
-            setPendingPatches([]);
-            setPendingCommand(null);
-            setRevertedEditIds([]);
-            setHasMoreMessages(false);
-            setTotalMessageCount(0);
-            setIsLoadingOlder(false);
+            let shouldClear = true;
+            if (pendingResetCountRef.current > 0) {
+              pendingResetCountRef.current -= 1;
+              shouldClear = !actedAfterResetRef.current;
+              if (pendingResetCountRef.current === 0) actedAfterResetRef.current = false;
+            }
+            if (shouldClear) {
+              streamingTextRef.current = '';
+              currentSessionIdRef.current = null;
+              setMessages([]);
+              setStreamingState(null);
+              setIsRunning(false);
+              setCurrentSessionId(null);
+              setAgentStatus('');
+              setNetworkRetry(null);
+              setCaptchaRequired(null);
+              setPatchHistory([]);
+              setPendingPatches([]);
+              setPendingCommand(null);
+              setRevertedEditIds([]);
+              setHasMoreMessages(false);
+              setTotalMessageCount(0);
+              setIsLoadingOlder(false);
+              setAnimateId(null);
+            }
             break;
-          case 'session_loaded':
-            setCurrentSessionId(data.session?.id || null);
+          }
+          case 'session_loaded': {
+            const sid = data.session?.id || null;
+            if (sid) ignoredSessionIdsRef.current.delete(sid);
+            currentSessionIdRef.current = sid;
+            setCurrentSessionId(sid);
             setMessages(resolveAtts(data.session?.messages || []));
             if (data.session?.provider) {
               const sp = data.session.provider;
@@ -251,6 +274,7 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             setNetworkRetry(null);
             setCaptchaRequired(null);
             break;
+          }
           case 'workspace_loaded':
             setActiveWorkspace(data.path);
             setFileTree(data.tree || []);
@@ -287,6 +311,9 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             break;
           }
           case 'agent_streaming':
+            if (data.sessionId && (ignoredSessionIdsRef.current.has(data.sessionId) || (currentSessionIdRef.current && data.sessionId !== currentSessionIdRef.current))) {
+              break;
+            }
             streamingTextRef.current = typeof data.text === 'string' ? data.text : '';
             setStreamingState({
               text: typeof data.text === 'string' ? data.text : '',
@@ -300,7 +327,7 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             break;
           case 'agent_message':
             
-            if (data.sessionId && currentSessionIdRef.current && data.sessionId !== currentSessionIdRef.current) {
+            if (data.sessionId && (ignoredSessionIdsRef.current.has(data.sessionId) || (currentSessionIdRef.current && data.sessionId !== currentSessionIdRef.current))) {
               console.log('Skipping background message for inactive view:', data.sessionId);
               break;
             }
@@ -355,6 +382,9 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             break;
           case 'task_finished':
           case 'task_stopped':
+            if (data.sessionId && (ignoredSessionIdsRef.current.has(data.sessionId) || (currentSessionIdRef.current && data.sessionId !== currentSessionIdRef.current))) {
+              break;
+            }
             setIsRunning(false);
             setAgentStatus('');
             setStreamingState(null);
@@ -577,6 +607,30 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
   }, []);
 
   const sendAction = useCallback((action: string, payload: Record<string, any> = {}) => {
+    if (action === 'new_chat') {
+      pendingResetCountRef.current += 1;
+      actedAfterResetRef.current = false;
+      streamingTextRef.current = '';
+      if (currentSessionIdRef.current) {
+        ignoredSessionIdsRef.current.add(currentSessionIdRef.current);
+      }
+      currentSessionIdRef.current = null;
+      setMessages([]);
+      setStreamingState(null);
+      setIsRunning(false);
+      setCurrentSessionId(null);
+      setAgentStatus('');
+      setNetworkRetry(null);
+      setCaptchaRequired(null);
+      setPatchHistory([]);
+      setPendingPatches([]);
+      setPendingCommand(null);
+      setRevertedEditIds([]);
+      setHasMoreMessages(false);
+      setTotalMessageCount(0);
+      setIsLoadingOlder(false);
+      setAnimateId(null);
+    }
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ action, ...payload }));
     } else {
@@ -608,6 +662,9 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
   }, [sendAction]);
 
   const loadSession = useCallback((id: string) => {
+    if (pendingResetCountRef.current > 0) actedAfterResetRef.current = true;
+    ignoredSessionIdsRef.current.delete(id);
+    currentSessionIdRef.current = id;
     sendAction('load_session', { sessionId: id });
     const s = sessions.find(x => x.id === id);
     if (s && s.workspacePath && s.workspacePath !== activeWorkspace) {
@@ -686,6 +743,7 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
       setAgentStatus(isFa ? 'ارتباط قطع شد — در حال اتصال مجدد...' : 'Engine disconnected — reconnecting...');
       return;
     }
+    if (pendingResetCountRef.current > 0) actedAfterResetRef.current = true;
     const userMsgId = Math.random().toString(36).substring(2, 9);
     setMessages(prev => [...prev, {
       id: userMsgId,
@@ -742,8 +800,29 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
     });
   }, [ws]);
 
+  const getBackendAuth = useCallback(() => authConnRef.current, []);
+
+  const downloadWorkspaceFile = useCallback(async (filename: string) => {
+  const { port, token } = authConnRef.current;
+  if (!port || !token || !filename) return;
+  const url = 'http://127.0.0.1:' + port + '/api/workspace-file?file=' + encodeURIComponent(filename) + '&token=' + encodeURIComponent(token);
+  try {
+  const res = await fetch(url);
+  if (!res.ok) return;
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = filename.split(/[\\/]/).filter(Boolean).pop() || 'file';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+  } catch {}
+  }, []);
+
   return {
-    accountInfo,
+  accountInfo,
     activeWorkspace,
     fileTree,
     selectedFileName,
@@ -803,5 +882,7 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
     folderPickerNotice,
     setFolderPickerNotice,
     browseDir,
-  };
-}
+    getBackendAuth,
+    downloadWorkspaceFile,
+    };
+    }

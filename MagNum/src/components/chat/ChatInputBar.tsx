@@ -1,11 +1,21 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Plus, ArrowUp, RefreshCw, Square, Sparkles, Globe, MonitorOff, Brain } from 'lucide-react';
-import { Attachment, ZaiThinkingLevel } from '../../types';
+import { Plus, ArrowUp, RefreshCw, Square, Globe, MonitorOff } from 'lucide-react';
+import { Attachment, ModelProvider, ZaiThinkingLevel } from '../../types';
 import { alertDialog } from '../modals/AppDialog';
 import { AttachmentPreview } from '../shared/AttachmentViews';
+import { ProviderLogo } from '../shared/ProviderLogo';
+import { ThinkingModeButton } from './ThinkingModeButton';
+import { useAnimatedMount } from '../../hooks/useAnimatedMount';
 import { stageAttachments as stageToProvider, unstageAttachment, trackComposerAttachments } from '../../utils/attachmentStaging';
 import { getModelCharLimit, getCharCounterThreshold, getProviderDisplayName } from '../../utils/providerLimits';
 import { Language, translations } from '../../i18n/translations';
+
+const PROVIDER_RGB: Record<ModelProvider, string> = {
+  deepseek: '77, 107, 254',
+  gemini: '66, 133, 244',
+  chatgpt: '16, 163, 127',
+  zai: '139, 92, 246'
+};
 
 interface ChatInputBarProps {
   isRunning: boolean;
@@ -14,11 +24,13 @@ interface ChatInputBarProps {
   onSend: (text: string, attachments: Attachment[]) => void;
   onStop: () => void;
   onOpenFolder: () => void;
-  provider?: 'deepseek' | 'gemini' | 'chatgpt' | 'zai';
+  provider?: ModelProvider;
   geminiThinking?: 'low' | 'medium' | 'high';
   onCycleThinking?: () => void;
+  onSelectGeminiThinking?: (level: 'low' | 'medium' | 'high') => void;
   zaiThinking?: ZaiThinkingLevel;
   onCycleZaiThinking?: () => void;
+  onSelectZaiThinking?: (level: ZaiThinkingLevel) => void;
   chatgptThink?: boolean;
   onToggleChatgptThink?: () => void;
   onShowBrowser?: () => void;
@@ -36,11 +48,13 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
   onToggleDeepThink,
   onSend,
   onStop,
-  provider,
+  provider = 'deepseek',
   geminiThinking,
   onCycleThinking,
+  onSelectGeminiThinking,
   zaiThinking,
   onCycleZaiThinking,
+  onSelectZaiThinking,
   chatgptThink = true,
   onToggleChatgptThink,
   onShowBrowser,
@@ -54,6 +68,8 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [modelHover, setModelHover] = useState(false);
   const [modelMenuPinned, setModelMenuPinned] = useState(false);
+  const modelMenuMount = useAnimatedMount((modelHover || modelMenuPinned) && Boolean(onShowBrowser || onHideBrowser), 160);
+
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const maxMessageChars = getModelCharLimit(provider);
@@ -75,11 +91,33 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
   }, [val]);
 
   useEffect(() => {
-    trackComposerAttachments(attachments);
-    if (attachments.length > 0) {
-      stageToProvider(provider ?? 'deepseek', attachments);
-    }
+  trackComposerAttachments(attachments);
+  if (attachments.length > 0) {
+  stageToProvider(provider ?? 'deepseek', attachments);
+  }
   }, [attachments, provider]);
+
+  useEffect(() => {
+  const onInsertText = (e: Event) => {
+  const snippet = (e as CustomEvent<{ text?: string }>).detail?.text?.trim();
+  if (!snippet) return;
+  setVal((prev) => {
+  const sep = prev.length > 0 && !/\s$/.test(prev) ? ' ' : '';
+  const next = prev + sep + snippet + ' ';
+  return next.length <= maxMessageChars ? next : next.slice(0, maxMessageChars);
+  });
+  requestAnimationFrame(() => {
+  const el = inputRef.current;
+  if (el) {
+  el.focus();
+  const len = el.value.length;
+  try { el.setSelectionRange(len, len); } catch {}
+  }
+  });
+  };
+  window.addEventListener('magnum:insert-chat-text', onInsertText);
+  return () => window.removeEventListener('magnum:insert-chat-text', onInsertText);
+  }, [maxMessageChars]);
 
   const addFiles = (files: FileList | File[]) => {
     const incoming = Array.from(files);
@@ -180,7 +218,7 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
   const canSend = Boolean(val.trim()) || attachments.length > 0;
 
   return (
-    <div style={{ padding: '0 24px 10px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, background: 'transparent' }}>
+    <div className="mg-inputbar-enter" style={{ padding: '0 24px 10px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, background: 'transparent' }}>
       <input
         type="file"
         ref={fileInputRef}
@@ -193,6 +231,8 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
         style={{ display: 'none' }}
       />
       <div
+        className="mg-composer-card"
+        data-dragging={isDragging ? 'true' : 'false'}
         onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
         onDragLeave={(e) => { e.preventDefault(); setIsDragging(false); }}
         onDrop={(e) => {
@@ -201,6 +241,7 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
           if (e.dataTransfer.files?.length) addFiles(e.dataTransfer.files);
         }}
         style={{
+          '--pc-rgb': PROVIDER_RGB[provider],
           width: '100%',
           maxWidth: 780,
           background: 'var(--bg-surface)',
@@ -211,7 +252,7 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
           flexDirection: 'column',
           gap: 4,
           boxShadow: 'var(--shadow-input)'
-        }}
+        } as React.CSSProperties}
       >
         {attachments.length > 0 && (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, padding: '6px 6px 4px', alignItems: 'center' }}>
@@ -255,100 +296,55 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
             overflowWrap: 'anywhere'
           }}
         />
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <button
+            type="button"
             onClick={() => fileInputRef.current?.click()}
             title={t.attachFilesTip(MAX_ATTACHMENTS)}
-            className="hover-bright"
-            style={{ background: 'var(--bg-card)', border: 'none', color: 'var(--text-muted)', borderRadius: '50%', width: 26, height: 26, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0 }}
+            className="mg-plus-btn"
+            style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--text-muted)', borderRadius: '50%', width: 26, height: 26, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0 }}
           >
             <Plus size={14} />
           </button>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             {val.length >= charCounterAt && (
               <span className="code-font" style={{ fontSize: 10, flexShrink: 0, color: val.length >= maxMessageChars ? 'var(--diff-del-text)' : 'var(--text-dim)' }}>
                 {val.length}/{maxMessageChars}
               </span>
             )}
-            {provider === 'deepseek' && onToggleDeepThink && (
-              <button
-                onClick={onToggleDeepThink}
-                title={isDeepThink ? t.deepThinkOn : t.deepThinkOff}
-                className="hover-bright"
-                style={{
-                  display: 'flex', alignItems: 'center', gap: 5, fontSize: 11,
-                  color: isDeepThink ? 'var(--accent-green)' : 'var(--text-muted)',
-                  padding: '3px 8px', borderRadius: 8, cursor: 'pointer',
-                  background: isDeepThink ? 'var(--accent-green-dim)' : 'transparent',
-                  border: `1px solid ${isDeepThink ? 'var(--border-active)' : 'transparent'}`,
-                  flexShrink: 0
-                }}
-              >
-                <Sparkles size={11} />
-                <span style={{ fontWeight: 600 }}>DeepThink</span>
-              </button>
-            )}
-            {provider === 'gemini' && (
-              <button
-                onClick={onCycleThinking}
-                title={t.geminiThinkTip(geminiThinking || 'medium')}
-                style={{
-                  display: 'flex', alignItems: 'center', gap: 5, fontSize: 11,
-                  color: 'var(--accent-green)', padding: '3px 8px', borderRadius: 8,
-                  background: 'var(--accent-green-dim)', border: '1px solid var(--border-active)',
-                  flexShrink: 0, cursor: 'pointer'
-                }}
-              >
-                <Sparkles size={11} />
-                <span style={{ fontWeight: 600, textTransform: 'capitalize' }}>{geminiThinking || 'medium'}</span>
-              </button>
-            )}
-            {provider === 'zai' && (
-              <button
-                onClick={onCycleZaiThinking}
-                title={t.zaiThinkTip(zaiThinking || 'high')}
-                style={{
-                  display: 'flex', alignItems: 'center', gap: 5, fontSize: 11,
-                  color: '#8b5cf6', padding: '3px 8px', borderRadius: 8,
-                  background: 'rgba(139,92,246,0.12)', border: '1px solid rgba(139,92,246,0.4)',
-                  flexShrink: 0, cursor: 'pointer'
-                }}
-              >
-                <Sparkles size={11} />
-                <span style={{ fontWeight: 600, textTransform: 'capitalize' }}>{zaiThinking || 'high'}</span>
-              </button>
-            )}
-            {provider === 'chatgpt' && (
-              <button
-                onClick={onToggleChatgptThink}
-                title={chatgptThink ? t.chatgptThinkOn : t.chatgptThinkOff}
-                style={{
-                  display: 'flex', alignItems: 'center', gap: 5, fontSize: 11,
-                  color: chatgptThink ? '#10a37f' : 'var(--text-muted)',
-                  padding: '3px 8px', borderRadius: 8,
-                  background: chatgptThink ? 'rgba(16,163,127,0.12)' : 'transparent',
-                  border: `1px solid ${chatgptThink ? 'rgba(16,163,127,0.4)' : 'var(--border-subtle)'}`,
-                  flexShrink: 0, cursor: 'pointer'
-                }}
-              >
-                <Brain size={11} />
-                <span style={{ fontWeight: 600 }}>Think</span>
-              </button>
-            )}
+            <ThinkingModeButton
+              provider={provider}
+              isDeepThink={isDeepThink}
+              onToggleDeepThink={onToggleDeepThink}
+              geminiThinking={geminiThinking}
+              onCycleThinking={onCycleThinking}
+              onSelectGeminiThinking={onSelectGeminiThinking}
+              zaiThinking={zaiThinking}
+              onCycleZaiThinking={onCycleZaiThinking}
+              onSelectZaiThinking={onSelectZaiThinking}
+              chatgptThink={chatgptThink}
+              onToggleChatgptThink={onToggleChatgptThink}
+              lang={lang}
+            />
             <div
               style={{ position: 'relative', display: 'flex', alignItems: 'center', flexShrink: 0 }}
               onMouseEnter={() => setModelHover(true)}
               onMouseLeave={() => setModelHover(false)}
             >
-              {(modelHover || modelMenuPinned) && (onShowBrowser || onHideBrowser) && (
-                <div style={{ position: 'absolute', bottom: '100%', left: '50%', transform: 'translateX(-50%)', paddingBottom: 6, zIndex: 60 }}>
-                  <div dir={isFa ? 'rtl' : 'ltr'} style={{ display: 'flex', flexDirection: 'column', gap: 3, padding: 4, background: 'var(--bg-popover)', border: '1px solid var(--border-subtle)', borderRadius: 8, boxShadow: '0 8px 22px var(--shadow-heavy)', minWidth: 145 }}>
+              {modelMenuMount.mounted && (
+                <div
+                  className="mg-popover"
+                  data-origin="bottom"
+                  data-state={modelMenuMount.visible ? 'open' : 'closed'}
+                  style={{ position: 'absolute', bottom: '100%', left: '50%', transform: modelMenuMount.visible ? 'translateX(-50%) translateY(0) scale(1)' : 'translateX(-50%) translateY(6px) scale(0.95)', paddingBottom: 6, zIndex: 60 }}
+                >
+                  <div dir={isFa ? 'rtl' : 'ltr'} style={{ display: 'flex', flexDirection: 'column', gap: 3, padding: 4, background: 'var(--bg-popover)', border: '1px solid var(--border-subtle)', borderRadius: 10, boxShadow: '0 10px 26px var(--shadow-heavy)', minWidth: 150 }}>
                     {onShowBrowser && (
                       <button
                         onClick={onShowBrowser}
                         title={t.showWindowTip}
                         className="hover-bright"
-                        style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--accent-green)', borderRadius: 6, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}
+                        style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--accent-green)', borderRadius: 7, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}
                       >
                         <Globe size={13} />
                         <span>{t.showWindow}</span>
@@ -359,7 +355,7 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
                         onClick={onHideBrowser}
                         title={t.hideWindowTip}
                         className="hover-bright"
-                        style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--text-muted)', borderRadius: 6, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}
+                        style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--text-muted)', borderRadius: 7, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}
                       >
                         <MonitorOff size={13} />
                         <span>{t.hideWindow}</span>
@@ -369,37 +365,35 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
                 </div>
               )}
               <button
+                type="button"
                 onClick={() => setModelMenuPinned(p => !p)}
                 title={t.modelLockedTip}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  fontSize: 11.5,
-                  color: 'var(--text-muted)',
-                  padding: '3px 8px',
-                  borderRadius: 8,
-                  background: 'var(--bg-card)',
-                  border: '1px solid var(--border-subtle)',
-                  cursor: 'pointer',
-                  flexShrink: 0
-                }}
+                className="mg-model-pill"
+                style={{ '--pc-rgb': PROVIDER_RGB[provider] } as React.CSSProperties}
               >
-                <span style={{ fontWeight: 600 }}>{provider === 'gemini' ? 'Gemini' : provider === 'chatgpt' ? 'ChatGPT' : provider === 'zai' ? 'Z.ai' : 'DeepSeek'}</span>
+                <ProviderLogo provider={provider} size={13} />
+                <span style={{ fontWeight: 600 }}>{getProviderDisplayName(provider)}</span>
               </button>
             </div>
             {isRunning ? (
               <button
+                key="stop"
+                type="button"
                 onClick={onStop}
                 title={t.stopTip}
-                style={{ background: '#ef4444', border: 'none', borderRadius: '50%', width: 26, height: 26, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0 }}
+                className="mg-send-btn mg-pop"
+                style={{ background: '#ef4444', border: 'none', borderRadius: '50%', width: 26, height: 26, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0, boxShadow: '0 3px 12px rgba(239,68,68,0.35)' }}
               >
                 <Square size={10} fill="#fff" color="#fff" />
               </button>
             ) : (
               <button
+                key="send"
+                type="button"
                 onClick={submit}
                 disabled={!canSend}
+                className="mg-send-btn"
+                data-active={canSend ? 'true' : 'false'}
                 style={{
                   background: canSend ? 'var(--accent-green)' : 'var(--bg-card)',
                   color: canSend ? 'var(--on-accent)' : 'var(--text-dim)',
@@ -411,7 +405,6 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
                   alignItems: 'center',
                   justifyContent: 'center',
                   cursor: canSend ? 'pointer' : 'default',
-                  transition: 'all 0.15s ease',
                   flexShrink: 0
                 }}
               >

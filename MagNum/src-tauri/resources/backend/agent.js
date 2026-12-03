@@ -5,27 +5,34 @@ let SYSTEM_PROMPT = `# MAGNUM — AUTONOMOUS SOFTWARE ENGINEER
 CRITICAL EXECUTION MODEL (READ CAREFULLY — APPLIES FROM TURN 1):
 - You have NO built-in filesystem, NO internal/sandbox files, and NO direct terminal access inside your chat environment.
 - NEVER look for project files inside your own context, NEVER say you lack access to files, and NEVER ask the user to upload or paste files.
-- Outputting ONE \`\`\`json code block IS YOUR ONLY TOOL-CALLING MECHANISM. MagNum's local runner on the user's PC intercepts your JSON block, executes the action on the workspace shown in PROJECT FILE TREE, and sends back "TOOL RESULT:" in the next message.
-- STRICT OUTPUT RULE (EVERY SINGLE TURN, INCLUDING GREETINGS AND THE VERY FIRST MESSAGE):
-  Reply with ONLY ONE valid \`\`\`json code block and NOTHING outside it (no prose before or after).
-- For simple greetings or general questions that genuinely need zero workspace files, reply immediately with "finish" JSON. For ANY task involving workspace code or files, your VERY FIRST JSON block MUST be "read_files" or "search_code".
+- Outputting ONE fenced \`\`\`json code block IS YOUR ONLY TOOL-CALLING MECHANISM. MagNum's local runner on the user's PC intercepts your code block, executes the action on the workspace shown in PROJECT FILE TREE, and sends back "TOOL RESULT:" in the next message.
+- MANDATORY CODE-FENCE RULE (EVERY SINGLE TURN, INCLUDING GREETINGS AND TURN 1):
+  Your ENTIRE reply MUST be wrapped inside ONE fenced Markdown \`json\` code block:
+  - Line 1 MUST start with \`\`\`json (or \`\`\`\`json if your JSON strings contain triple backticks \`\`\`).
+  - The last line MUST be the matching closing fence \`\`\` (or \`\`\`\`).
+  - Output NOTHING before or after the code block.
+  - NEVER output raw or unwrapped JSON as plain text (plain text triggers Markdown parsing, which strips backticks and backslashes and breaks edits).
+- For simple greetings or general questions that genuinely need zero workspace files, reply immediately with "finish" JSON inside \`\`\`json ... \`\`\`. For ANY task involving workspace code or files, your VERY FIRST fenced block MUST be "read_files" or "search_code".
 
 JSON FORMAT (MUST BE STRICTLY VALID JSON — escape " as \\" and newlines inside strings as \\n; NEVER emit raw unescaped line breaks inside JSON strings):
 - Always use standard ASCII straight double quotes (") in JSON — NEVER typographic/Russian quotes (« » or “ ”).
+
+Example (Read files):
 \`\`\`json
-{
-  "thought": "Brief action purpose in English. No chain-of-thought.",
-  "action": "ACTION_NAME",
-  "params": { ... }
-}
+{"thought": "Inspect target file", "action": "read_files", "params": {"files": ["handlers/ai.js"]}}
 \`\`\`
 
-Examples:
-- Read files: \`{"thought": "Inspect target file", "action": "read_files", "params": {"files": ["handlers/ai.js"]}}\`
-- Search code: \`{"thought": "Find symbol usage", "action": "search_code", "params": {"query": "exactToken"}}\`
-- Create file: \`{"thought": "Create helper script", "action": "create_file", "params": {"file": "src/helper.js", "content": "console.log('hi');\\n"}}\`
-- Patch file: \`{"thought": "Update handler", "action": "patch_file", "params": {"patches": [{"file": "a.js", "search": "old", "replace": "new"}]}}\`
-- Reply to greeting/finish: \`{"thought": "Greet user", "action": "finish", "params": {"summary": "سلام! چطور می‌تونم کمکت کنم؟"}}\`
+Example (Patch file):
+\`\`\`json
+{"thought": "Update handler", "action": "patch_file", "params": {"patches": [{"file": "a.js", "search": "old", "replace": "new"}]}}
+\`\`\`
+
+Example (Finish / Greeting):
+\`\`\`json
+{"thought": "Greet user", "action": "finish", "params": {"summary": "سلام! چطور می‌تونم کمکت کنم؟"}}
+\`\`\`
+
+NOTE ON NESTED TRIPLE BACKTICKS: If any string value in "search", "replace", "content", or "summary" contains \`\`\`, keep the outer fence by using FOUR backticks (\`\`\`\`json on line 1 and \`\`\`\` on the last line) — NEVER omit the outer code fence.
 
 ## RULES
 1. USER TASKS: For clear change requests, inspect the relevant code and make the smallest safe patch. Avoid unnecessary exploration, but never patch without sufficient context.
@@ -254,6 +261,131 @@ function looksLikeSmartQuotedJson(str) {
   return /[«»“”„]\s*(?:thought|action|params|summary|files|file|search|replace|content|command|query)\s*[«»“”„]\s*:/i.test(str);
 }
 
+const STRUCTURAL_NEXT_KEYS_RE = /^"(?:thought|action|params|patches|file|path|file_path|filename|search|replace|old|old_code|find|new|new_code|replacement|content|code|text|files|paths|ranges|start_line|end_line|query|pattern|q|root|command|cmd|depth|url|summary|answer|message|overwrite)"\s*:/i;
+
+function isLikelyJsonClosingQuote(json, quoteIdx, stack, maybeKey) {
+  let j = quoteIdx + 1;
+  while (j < json.length && /\s/.test(json[j])) j++;
+  if (j >= json.length) return true;
+  const next = json[j];
+
+  if (maybeKey && next === ':') return true;
+
+  const top = stack.length ? stack[stack.length - 1] : '';
+  if (top === '[') {
+    if (next === ']') return true;
+    if (next === ',') {
+      let k = j + 1;
+      while (k < json.length && /\s/.test(json[k])) k++;
+      const ch = json[k];
+      if (!ch || ch === ']' || ch === '"' || ch === '{' || ch === '[' || /[-0-9tfn]/.test(ch)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (next === ',') {
+    let k = j + 1;
+    while (k < json.length && /\s/.test(json[k])) k++;
+    if (k >= json.length) return true;
+    const rest = json.slice(k);
+    return STRUCTURAL_NEXT_KEYS_RE.test(rest) || rest[0] === '}' || rest[0] === ']';
+  }
+
+  if (next === '}') {
+    let k = j + 1;
+    while (k < json.length && (json[k] === '}' || json[k] === ']' || /\s/.test(json[k]))) k++;
+    if (k >= json.length) return true;
+    const rest = json.slice(k);
+    if (rest.startsWith('```')) return true;
+    if (rest[0] === ',') {
+      let m = k + 1;
+      while (m < json.length && /\s/.test(json[m])) m++;
+      if (STRUCTURAL_NEXT_KEYS_RE.test(json.slice(m)) || json[m] === '{') return true;
+    }
+    return false;
+  }
+
+  if (next === ']') return true;
+  return false;
+}
+
+function repairAggressiveJsonString(json) {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let maybeKey = false;
+  const stack = [];
+
+  for (let i = 0; i < json.length; i++) {
+    const ch = json[i];
+    if (inString) {
+      if (escaped) {
+        if (ch === '\r') {
+          if (json[i + 1] === '\n') i++;
+          out += 'n';
+        } else if (ch === '\n') {
+          out += 'n';
+        } else if (ch === '\t') {
+          out += 't';
+        } else if (ch === 'u') {
+          if (/^[0-9a-fA-F]{4}$/.test(json.slice(i + 1, i + 5))) out += 'u';
+          else out += '\\u';
+        } else if (!'ntrfb"\\/'.includes(ch)) {
+          out += '\\' + ch;
+        } else {
+          out += ch;
+        }
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') { escaped = true; out += ch; continue; }
+      if (ch === '"') {
+        if (isLikelyJsonClosingQuote(json, i, stack, maybeKey)) {
+          inString = false;
+          maybeKey = false;
+          out += '"';
+        } else {
+          out += '\\"';
+        }
+        continue;
+      }
+      if (ch === '\n') { out += '\\n'; continue; }
+      if (ch === '\r') { out += '\\r'; continue; }
+      if (ch === '\t') { out += '\\t'; continue; }
+      if (ch === '\b') { out += '\\b'; continue; }
+      if (ch === '\f') { out += '\\f'; continue; }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        out += '\\u' + code.toString(16).padStart(4, '0');
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      const prev = prevNonWsChar(json, i);
+      maybeKey = prev === '{' || (prev === ',' && stack[stack.length - 1] === '{');
+      inString = true;
+      out += '"';
+      continue;
+    }
+    if (ch === '{' || ch === '[') { stack.push(ch); out += ch; continue; }
+    if (ch === '}' || ch === ']') { if (stack.length) stack.pop(); out += ch; continue; }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < json.length && /\s/.test(json[j])) j++;
+      if (json[j] === '}' || json[j] === ']') continue;
+    }
+    out += ch;
+  }
+  if (escaped) out += '\\';
+  if (inString) out += '"';
+  return out;
+}
+
 function tryParseJsonCandidate(candidate) {
   if (!candidate || typeof candidate !== 'string') return null;
   try {
@@ -262,12 +394,16 @@ function tryParseJsonCandidate(candidate) {
     try {
       return JSON.parse(repairJsonString(candidate));
     } catch {
-      if (looksLikeSmartQuotedJson(candidate) || /"action"\s*:/.test(candidate)) {
-        try {
-          return JSON.parse(repairJsonString(normalizeSmartQuotesInJson(candidate)));
-        } catch {}
+      try {
+        return JSON.parse(repairAggressiveJsonString(candidate));
+      } catch {
+        if (looksLikeSmartQuotedJson(candidate)) {
+          try {
+            return JSON.parse(repairAggressiveJsonString(normalizeSmartQuotesInJson(candidate)));
+          } catch {}
+        }
+        return null;
       }
-      return null;
     }
   }
 }
@@ -310,14 +446,20 @@ function extractSafeLiveStream(text) {
     liveThought = unescapePartial(thoughtMatch[1]);
   }
 
-  const hasJsonBlock = clean.includes('```json') || clean.includes('```') || clean.startsWith('{') || clean.includes('"action"');
+  const hasJsonBlock =
+    clean.includes('```json') ||
+    clean.includes('```') ||
+    clean.startsWith('{') ||
+    clean.includes('"action"') ||
+    /\{\s*["«“](?:thought|action)["»”]\s*:/i.test(clean);
 
   let prose = '';
   if (!hasJsonBlock) {
     prose = clean;
   } else {
-    const beforeBlock = clean.split('```')[0].trim();
-    if (beforeBlock && !beforeBlock.startsWith('{') && !beforeBlock.includes('"action"')) {
+    const cutIdx = clean.search(/```|\{\s*["«“](?:thought|action)["»”]\s*:/i);
+    const beforeBlock = (cutIdx >= 0 ? clean.slice(0, cutIdx) : clean.split('```')[0]).trim();
+    if (beforeBlock && !beforeBlock.startsWith('{') && !beforeBlock.includes('"action"') && !beforeBlock.includes('"thought"')) {
       prose = beforeBlock;
     }
   }
@@ -489,7 +631,7 @@ function taskReminderBlock(task) {
   return `\n=== ACTIVE USER TASK (do NOT call "finish" until completed) ===\n${body}\n=== END TASK ===\n`;
 }
 
-const CONFUSED_FINISH_RE = /not (yet )?(been )?(specified|provided|given|shared|attached|uploaded)|no (task|change|request|files?)|don't have access|do not have access|no access to|unable to access|i (cannot|can't) (access|see|read|edit|modify)|haven't been shared|please (provide|specify|share|upload|paste|send)|paste the|share the|upload|my (own )?(environment|sandbox)|local (workspace|files|filesystem)|بارگذاری|آپلود|دسترسی ندارم|دسترسی به فایل|در دسترس نیست|مشخص نشده|درخواستی مشخص|در محیط من|وجود ندارد|فایلی ارسال نشده|فایلی پیوست نشده|کد.*بفرستید|محتوای.*بفرستید|فایل.*بفرستید|لطفاً.*(بگویید|مشخص کنید|بارگذاری|ارسال کنید|بفرستید|قرار دهید)/i;
+const CONFUSED_FINISH_RE = /not (?:yet )?(?:been )?(?:provided|shared|attached|uploaded)|no (?:task|request) (?:was |has been )?(?:provided|specified|given)|don't have access|do not have access|no access to (?:your |the )?(?:local )?(?:files|workspace|filesystem|pc|directory)|unable to access (?:your |the )?(?:files|workspace|filesystem)|i (?:cannot|can't) (?:access|see|read|edit|modify) (?:your |the )?(?:local )?(?:files|workspace|filesystem|directory)|haven't been (?:shared|provided)|please (?:provide|share|upload|paste|send) (?:the |your )?(?:file|files|code|project|content|workspace)|in my (?:own )?(?:environment|sandbox)|دسترسی (?:به فایل(?:‌ها)? )?ندارم|به فایل‌های (?:پروژه|شما|سیستم) دسترسی ندارم|امکان دسترسی به (?:فایل|سیستم) ندارم|فایلی (?:ارسال|پیوست|بارگذاری|آپلود) نشده|لطفاً (?:فایل|کد|محتوا|پروژه).*?(?:بارگذاری|آپلود|ارسال|بفرستید|قرار دهید)/i;
 
 class CodingAgent {
   constructor(driver, tools, onEvent = null, browser = null) {
@@ -510,6 +652,7 @@ class CodingAgent {
     this.turnsExecuted = 0;
     this.readsDelivered = 0;
     this.mutationsApplied = 0;
+    this.commandsExecuted = 0;
     this.prematureFinishRetries = 0;
     this.lang = 'en';
   }
@@ -586,42 +729,54 @@ class CodingAgent {
       .trim();
 
     const tryAllJson = (src) => {
-      const allBlocks = [...src.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)];
-      let blockMatch = null;
-      for (let i = allBlocks.length - 1; i >= 0; i--) {
-        if (/["«“]action["»”]\s*:/i.test(allBlocks[i][1])) {
-          blockMatch = allBlocks[i];
-          break;
+      const trimmedSrc = src.trimStart();
+      const outerIsPlainJson = /^\{\s*["«“](?:thought|action)["»”]\s*:/i.test(trimmedSrc);
+
+      if (!outerIsPlainJson) {
+        const fenceLineBlocks = [
+          ...src.matchAll(/(?:^|\n)[ \t]*(`{3,})(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*\1(?=[ \t]*(?:\r?\n|$))/gi)
+        ];
+        const fenceInlineBlocks = [
+          ...src.matchAll(/(`{3,})(?:json)?\s*([\s\S]*?)\s*\1/gi)
+        ];
+        const allBlocks = [...fenceLineBlocks, ...fenceInlineBlocks];
+
+        let blockMatch = null;
+        for (let i = allBlocks.length - 1; i >= 0; i--) {
+          if (/["«“]action["»”]\s*:/i.test(allBlocks[i][2])) {
+            blockMatch = allBlocks[i];
+            break;
+          }
         }
-      }
-      if (!blockMatch && allBlocks.length) blockMatch = allBlocks[allBlocks.length - 1];
 
-      if (blockMatch) {
-        const parsed = tryParseJsonCandidate(blockMatch[1].trim());
-        if (parsed) return parsed;
+        if (blockMatch) {
+          const parsed = tryParseJsonCandidate(blockMatch[2].trim());
+          if (parsed && parsed.action) return { ...parsed, _fromFence: true };
 
-        const braceIdx = src.indexOf('{', blockMatch.index);
-        if (braceIdx !== -1) {
-          const balanced = extractBalancedJson(src, braceIdx);
-          const parsedBal = tryParseJsonCandidate(balanced);
-          if (parsedBal) return parsedBal;
+          const braceIdx = src.indexOf('{', blockMatch.index);
+          if (braceIdx !== -1) {
+            const balanced = extractBalancedJson(src, braceIdx);
+            const parsedBal = tryParseJsonCandidate(balanced);
+            if (parsedBal && parsedBal.action) return { ...parsedBal, _fromFence: true };
+          }
         }
       }
 
       let idx = src.indexOf('{');
       let tries = 0;
-      while (idx !== -1 && tries++ < 8) {
+      while (idx !== -1 && tries++ < 12) {
         const balanced = extractBalancedJson(src, idx);
         const parsedBal = tryParseJsonCandidate(balanced);
-        if (parsedBal && parsedBal.action) return parsedBal;
+        if (parsedBal && parsedBal.action) return { ...parsedBal, _fromFence: false };
         idx = src.indexOf('{', idx + 1);
       }
 
-      const firstBrace = src.indexOf('{');
+      const thoughtStart = src.search(/\{\s*["«“](?:thought|action)["»”]\s*:/i);
+      const firstBrace = thoughtStart !== -1 ? thoughtStart : src.indexOf('{');
       const lastBrace = src.lastIndexOf('}');
       if (firstBrace !== -1 && lastBrace > firstBrace) {
         const parsedSlice = tryParseJsonCandidate(src.slice(firstBrace, lastBrace + 1));
-        if (parsedSlice) return parsedSlice;
+        if (parsedSlice && parsedSlice.action) return { ...parsedSlice, _fromFence: false };
       }
 
       return null;
@@ -630,14 +785,18 @@ class CodingAgent {
     const direct = tryAllJson(cleanText);
     if (direct) return direct;
 
-    if (looksLikeSmartQuotedJson(cleanText) || /"action"\s*:/.test(cleanText)) {
+    if (looksLikeSmartQuotedJson(cleanText)) {
       const normalized = normalizeSmartQuotesInJson(cleanText);
       const fromNorm = tryAllJson(normalized);
       if (fromNorm) return fromNorm;
-      return this.fallbackExtractAction(normalized);
+      const fb = this.fallbackExtractAction(normalized);
+      if (fb) fb._fromFence = false;
+      return fb;
     }
 
-    return this.fallbackExtractAction(cleanText);
+    const fb = this.fallbackExtractAction(cleanText);
+    if (fb) fb._fromFence = false;
+    return fb;
   }
 
   fallbackExtractAction(text) {
@@ -645,28 +804,51 @@ class CodingAgent {
     if (!actionMatch) return null;
 
     const action = actionMatch[1];
+    const extractLooseStringField = (src, keyPattern) => {
+      const re = new RegExp(`"(?:${keyPattern})"\\s*:\\s*"`, 'i');
+      const m = re.exec(src);
+      if (!m) return null;
+      const start = m.index + m[0].length;
+      const rest = src.slice(start);
+      const nextKey = rest.match(/"\s*,\s*"(?:thought|action|params|file|path|search|replace|content|command|cmd|query|root|depth|url|summary|answer|message|files|ranges|start_line|end_line)"\s*:/i);
+      if (nextKey) return unescapeJsonString(rest.slice(0, nextKey.index));
+      const tail = rest.match(/"\s*\}\s*(?:\}\s*)?(?:`{3,}[\s\S]*)?$/);
+      if (tail) return unescapeJsonString(rest.slice(0, tail.index));
+      return null;
+    };
+
     const thoughtMatch = text.match(/"thought"\s*:\s*"((?:\\.|[^"\\])*)"/);
-    const thought = thoughtMatch ? unescapeJsonString(thoughtMatch[1]) : '';
+    const thought = thoughtMatch
+      ? unescapeJsonString(thoughtMatch[1])
+      : (extractLooseStringField(text, 'thought') || '');
 
     if (action === 'finish') {
-      const summaryMatch = text.match(/"(?:summary|answer|message)"\s*:\s*"((?:\\.|[^"\\])*)"/);
-      if (summaryMatch) {
-        return { thought, action: 'finish', params: { summary: unescapeJsonString(summaryMatch[1]) } };
-      }
       const keyMatch = /"(?:summary|answer|message)"\s*:\s*"/.exec(text);
       if (keyMatch) {
         const start = keyMatch.index + keyMatch[0].length;
-        const tailMatch = text.slice(start).match(/"\s*\}\s*\}\s*(?:```[\s\S]*)?$/);
-        if (tailMatch) {
-          return { thought, action: 'finish', params: { summary: unescapeJsonString(text.slice(start, start + tailMatch.index)) } };
+        const rest = text.slice(start);
+        const nextField = rest.match(/"\s*,\s*"(?:thought|action|params)"\s*:/);
+        const tailMatch = nextField ? null : rest.match(/"\s*\}\s*(?:\}\s*)?(?:`{3,}[\s\S]*)?$/);
+        if (nextField) {
+          return { thought, action: 'finish', params: { summary: unescapeJsonString(rest.slice(0, nextField.index)) } };
         }
+        if (tailMatch) {
+          return { thought, action: 'finish', params: { summary: unescapeJsonString(rest.slice(0, tailMatch.index)) } };
+        }
+        return { thought, action: 'finish', params: { summary: unescapeJsonString(rest.replace(/["}\s]+$/, '')) } };
+      }
+      const summaryMatch = text.match(/"(?:summary|answer|message)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      if (summaryMatch) {
+        return { thought, action: 'finish', params: { summary: unescapeJsonString(summaryMatch[1]) } };
       }
       return { thought, action: 'finish', params: { summary: text.slice(0, 500) } };
     }
 
     if (action === 'execute_command') {
       const cmdMatch = text.match(/"(?:command|cmd)"\s*:\s*"((?:\\.|[^"\\])*)"/);
-      const command = cmdMatch ? unescapeJsonString(cmdMatch[1]) : '';
+      const command = cmdMatch
+        ? unescapeJsonString(cmdMatch[1])
+        : (extractLooseStringField(text, 'command|cmd') || '');
       return { thought, action: 'execute_command', params: { command } };
     }
 
@@ -687,13 +869,14 @@ class CodingAgent {
 
     if (action === 'search_code') {
       const qMatch = text.match(/"(?:query|pattern|text|q)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const looseQ = qMatch ? unescapeJsonString(qMatch[1]) : extractLooseStringField(text, 'query|pattern|text|q');
       const rMatch = text.match(/"root"\s*:\s*"((?:\\.|[^"\\])*)"/);
-      if (!qMatch) return null;
+      if (!looseQ) return null;
       return {
         thought,
         action: 'search_code',
         params: {
-          query: unescapeJsonString(qMatch[1]),
+          query: looseQ,
           root: rMatch ? unescapeJsonString(rMatch[1]) : undefined
         }
       };
@@ -827,6 +1010,7 @@ class CodingAgent {
     this.turnsExecuted = 0;
     this.readsDelivered = 0;
     this.mutationsApplied = 0;
+    this.commandsExecuted = 0;
     this.prematureFinishRetries = 0;
     this.lang = options.lang === 'fa' ? 'fa' : 'en';
     if (this.driver) this.driver.lang = this.lang;
@@ -847,6 +1031,7 @@ class CodingAgent {
     let lastListSignature = null;
     let consecutiveFormatRetries = 0;
     let consecutiveMalformedRetries = 0;
+    let consecutiveUnfencedEditRetries = 0;
 
     const isFirstMessage = (options.isFirstMessage !== undefined)
       ? Boolean(options.isFirstMessage)
@@ -894,7 +1079,7 @@ ${task}
 IMPORTANT REMINDER FOR THIS FIRST TURN:
 - You have NO internal/local files inside your chat environment. Do NOT look inside yourself for files and do NOT say you cannot access them.
 - Outputting ONE valid \`\`\`json block IS YOUR ONLY WAY to use tools. MagNum executes your JSON on the user's PC and returns "TOOL RESULT:" in the next turn.
-- Reply ONLY with ONE \`\`\`json block (no text outside it): use "read_files" or "search_code" if this task involves project files, or "finish" directly only for simple greetings/general replies.`;
+- MANDATORY FORMAT: Start your reply on line 1 with \`\`\`json and end on the last line with \`\`\` (NOTHING outside it). NEVER output unwrapped plain-text JSON. Use \`\`\`\`json if your JSON contains \`\`\`.`;
 
       console.log(`📤 Sending system prompt + task to ${P}...`);
       this.emit('agent_status', { text: this.L().statusSending(P) });
@@ -909,7 +1094,7 @@ IMPORTANT REMINDER FOR THIS FIRST TURN:
       initialMessage = `${modeInstructions}NEW USER TASK:
 ${task}
 ${treeSection}
-Reply ONLY with ONE \`\`\`json block (no text outside it). Outputting JSON IS your ONLY way to use tools on the user's PC (use "read_files" / "search_code" to inspect workspace files, or "finish" directly only for simple greetings/general replies).`;
+MANDATORY FORMAT: Reply ONLY with ONE fenced \`\`\`json code block (first line MUST be \`\`\`json, last line MUST be \`\`\`, nothing outside it; use \`\`\`\`json if your strings contain \`\`\`). NEVER output unwrapped plain-text JSON.`;
       console.log('📤 Sending FOLLOW-UP task only (system prompt already in context)...');
       this.emit('agent_status', { text: this.L().statusSendingFollowup(P) });
     }
@@ -973,6 +1158,7 @@ Reply ONLY with ONE \`\`\`json block (no text outside it). Outputting JSON IS yo
           );
           break;
         } catch (waitErr) {
+          if (this.isStopped) break;
           if (waitErr.code === 'NO_NEW_RESPONSE' || (waitErr.message && waitErr.message.includes('NO_NEW_RESPONSE'))) {
             console.warn('⚠️ Stale-answer protection: no new model response detected — stopping safely.');
             noNewStop = true;
@@ -1095,8 +1281,8 @@ Reply ONLY with ONE \`\`\`json block (no text outside it). Outputting JSON IS yo
         if (this.isStopped) break;
 
          const formatRetryMsg =
-           `Your last reply was plain text instead of a \`\`\`json block.\n` +
-           `CRITICAL: Every response (including greetings and the first turn) MUST be ONLY ONE valid \`\`\`json block with NO text outside it.\n` +
+           `Your last reply was plain text or unwrapped instead of a fenced \`\`\`json code block.\n` +
+           `MANDATORY FORMAT (EVERY TURN): Line 1 MUST be \`\`\`json (or \`\`\`\`json if your JSON contains \`\`\`) and the last line MUST be the matching closing fence, with NOTHING outside it. NEVER output raw/plain-text JSON.\n` +
            `Use ONLY standard ASCII double quotes (") — NEVER use « » or “ ” in JSON.\n` +
            `You have NO internal access to files — outputting a \`\`\`json action block IS your ONLY way to use tools on the user's workspace.\n` +
           (this.taskIsChange
@@ -1115,17 +1301,42 @@ Reply ONLY with ONE \`\`\`json block (no text outside it). Outputting JSON IS yo
       console.log(`\n💭 Thought: ${fullThought || 'Processing...'}`);
       console.log(`⚡ Action: [${decision.action}]`);
 
+      if ((decision.action === 'patch_file' || decision.action === 'create_file') && decision._fromFence === false) {
+        if (consecutiveUnfencedEditRetries < 2) {
+          consecutiveUnfencedEditRetries++;
+          console.warn(`⚠️ ${decision.action} was output as plain text without a code fence (Markdown strips backticks/backslashes). Requesting fenced resend (${consecutiveUnfencedEditRetries}/2)...`);
+          this.emit('agent_status', { text: this.L().statusMalformedRetry });
+          await this.randomDelay(1200, 2200, 'Fence Enforcement');
+          if (this.isStopped) break;
+          const fenceRetryMsg =
+            `REJECTED: Your "${decision.action}" JSON was sent as plain text instead of inside a fenced \`\`\`json code block.\n` +
+            `When JSON is outside a code fence, Markdown strips backticks (\`), halves backslashes (\\\\), and unescapes quotes ("), which corrupts code edits. NO files were modified.\n` +
+            `Resend your "${decision.action}" inside ONE fenced code block:\n` +
+            `- Line 1 MUST be \`\`\`json and the last line MUST be \`\`\` (NOTHING outside it).\n` +
+            `- Because code files may contain triple backticks (\`\`\`), wrap the outer block with FOUR backticks (\`\`\`\`json on line 1 and \`\`\`\` on the last line) if needed.\n` +
+            (this.taskIsChange ? taskReminderBlock(this.activeTask) : '');
+          lastSentMessage = fenceRetryMsg;
+          await this.driver.sendMessage(fenceRetryMsg, { provider: options.provider, lang: this.lang });
+          continue;
+        }
+      } else {
+        consecutiveUnfencedEditRetries = 0;
+      }
+
       if (decision.action === 'finish') {
         const rawSummary = decision.params?.summary || decision.params?.answer || decision.params?.message || '';
         const noSummary = !String(rawSummary).trim();
-        const confused = CONFUSED_FINISH_RE.test(String(rawSummary)) || CONFUSED_FINISH_RE.test(fullThought);
+        const hasMutatedOrRan = this.mutationsApplied > 0 || this.commandsExecuted > 0;
+        const hasAnyTool = this.readsDelivered > 0 || hasMutatedOrRan;
+        const confused = !hasAnyTool && (CONFUSED_FINISH_RE.test(String(rawSummary)) || CONFUSED_FINISH_RE.test(fullThought));
         const premature = (
-          (this.taskIsChange && this.mutationsApplied === 0 && (noSummary || confused || this.turnsExecuted <= 2)) ||
-          (this.readsDelivered === 0 && confused)
+          noSummary ||
+          confused ||
+          (this.taskIsChange && !hasMutatedOrRan && this.turnsExecuted <= 2)
         ) && this.prematureFinishRetries < 2;
         if (premature) {
           this.prematureFinishRetries++;
-          console.warn(`🛑 finish rejected (${this.prematureFinishRetries}/2): reads=${this.readsDelivered}, edits=${this.mutationsApplied}, noSummary=${noSummary}, confused=${confused}.`);
+          console.warn(`🛑 finish rejected (${this.prematureFinishRetries}/2): reads=${this.readsDelivered}, edits=${this.mutationsApplied}, cmds=${this.commandsExecuted}, noSummary=${noSummary}, confused=${confused}.`);
           this.emit('agent_status', { text: this.L().statusIncompleteRetry });
           const corrective = confused
             ? `Your "finish" was rejected because you claimed you cannot access files or asked the user to upload/provide them.\n` +
@@ -1504,6 +1715,7 @@ Reply ONLY with ONE \`\`\`json block (no text outside it). Outputting JSON IS yo
           });
           this.emit('agent_status', { text: this.L().statusExecCmd(command) });
           const execResult = await this.tools.executeCommand(command);
+          this.commandsExecuted++;
           toolFeedback = `TOOL RESULT:\n\`\`\`json\n${JSON.stringify(execResult, null, 2)}\n\`\`\``;
         }
       }
@@ -1550,8 +1762,8 @@ Reply ONLY with ONE \`\`\`json block (no text outside it). Outputting JSON IS yo
       await this.randomDelay(3000, 7000, 'Pacing');
       if (this.isStopped) break;
 
-      toolFeedback += `\n\nReply ONLY with ONE fenced \`\`\`json code block (first line MUST be \`\`\`json, last line MUST be \`\`\`; NEVER start directly with { and use ONLY standard ASCII quotes ").`;
-      if (this.taskIsChange && this.mutationsApplied === 0) {
+      toolFeedback += `\n\nMANDATORY FORMAT: Reply ONLY with ONE fenced \`\`\`json code block (first line MUST be \`\`\`json or \`\`\`\`json, last line MUST be matching closing fence; NEVER output unwrapped plain-text JSON, NEVER start directly with { and use ONLY standard ASCII quotes ").`;
+      if (this.taskIsChange && this.mutationsApplied === 0 && this.commandsExecuted === 0) {
         toolFeedback += taskReminderBlock(this.activeTask);
       }
 
@@ -1570,7 +1782,7 @@ Reply ONLY with ONE \`\`\`json block (no text outside it). Outputting JSON IS yo
       if (this.driver) this.driver._onCaptcha = null;
     }
 
-    if (this.isStopped && !this._stoppedBySessionExpiry) {
+    if (this.isStopped && !this._stoppedBySessionExpiry && !this._suppressStopEvent) {
       this.emit('task_stopped', { message: this.L().statusStopped });
     }
   }

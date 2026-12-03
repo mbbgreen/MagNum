@@ -4,7 +4,7 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 const http = require('node:http');
-const { exec, spawn } = require('node:child_process');
+const { exec, execFile, spawn } = require('node:child_process');
 const { WebSocketServer } = require('ws');
 const { launchStealthContext, ensureNativeWindowAwake, usingPatchright } = require('./stealth');
 const ProjectTools = require('./tools');
@@ -179,6 +179,9 @@ let isParkingDeepSeek = false;
 let isManualDeepSeekLogout = false;
 let isLaunchingDeepSeek = false;
 let currentSessionId = null;
+let activePromptEpoch = 0;
+let activeNewChatId = 0;
+let pendingNewChatOp = Promise.resolve();
 let currentLang = 'en';
 let geminiLoginCheckTimer = null;
 let activeProvider = null;          
@@ -756,7 +759,103 @@ server.on('request', async (req, res) => {
     return;
   }
 
-  if (req.method === 'POST' && req.url === '/api/browser-sync') {
+  if (req.method === 'GET' && (req.url || '').startsWith('/api/workspace-file')) {
+ const host = req.headers['host'] || '';
+ if (!host.startsWith('localhost:') && !host.startsWith('127.0.0.1:')) { res.writeHead(403); res.end(); return; }
+    const u = new URL(req.url, 'http://' + (host || 'localhost'));
+    const token = u.searchParams.get('token') || '';
+    const rel = u.searchParams.get('file') || '';
+ const okToken = token.length === WS_SECRET_TOKEN.length &&
+ crypto.timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(WS_SECRET_TOKEN, 'utf8'));
+ if (!okToken) { res.writeHead(401); res.end(); return; }
+ if (!currentTools || !rel) { res.writeHead(404); res.end(); return; }
+ const wsRootF = path.resolve(currentTools.workspaceDir);
+ const fullF = path.resolve(wsRootF, rel);
+ if (!fullF.startsWith(wsRootF + path.sep)) { res.writeHead(403); res.end(); return; }
+ try {
+ const buf = await fs.readFile(fullF);
+ const originF = req.headers['origin'] || '';
+ if (originF && ALLOWED_ORIGINS.some(o => originF.startsWith(o))) res.setHeader('Access-Control-Allow-Origin', originF);
+ res.writeHead(200, {
+ 'Content-Type': 'application/octet-stream',
+ 'Content-Length': buf.length,
+        'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(path.basename(fullF)),
+ 'X-Content-Type-Options': 'nosniff'
+ });
+ res.end(buf);
+ } catch {
+ res.writeHead(404);
+ res.end();
+ }
+ return;
+ }
+
+ if (req.method === 'GET' && (req.url || '').startsWith('/api/clipboard-read')) {
+ const host = req.headers['host'] || '';
+ if (!host.startsWith('localhost:') && !host.startsWith('127.0.0.1:')) { res.writeHead(403); res.end(); return; }
+    const u = new URL(req.url, 'http://' + (host || 'localhost'));
+    const token = u.searchParams.get('token') || '';
+    const okToken = token.length === WS_SECRET_TOKEN.length &&
+ crypto.timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(WS_SECRET_TOKEN, 'utf8'));
+ if (!okToken) { res.writeHead(401); res.end(); return; }
+ const originC = req.headers['origin'] || '';
+ if (originC && ALLOWED_ORIGINS.some(o => originC.startsWith(o))) res.setHeader('Access-Control-Allow-Origin', originC);
+
+ if (process.platform !== 'win32') {
+ res.writeHead(200, { 'Content-Type': 'application/json' });
+ res.end(JSON.stringify({ kind: 'empty' }));
+ return;
+ }
+
+  const psScript = [
+    'Add-Type -AssemblyName System.Windows.Forms',
+    'Add-Type -AssemblyName System.Drawing',
+    'try {',
+    '  if ([System.Windows.Forms.Clipboard]::ContainsText()) {',
+    '    $t = [System.Windows.Forms.Clipboard]::GetText()',
+    '    $bytes = [System.Text.Encoding]::UTF8.GetBytes($t)',
+    "    [Console]::Out.WriteLine('TEXT:' + [Convert]::ToBase64String($bytes))",
+    '  } elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {',
+    '    $img = [System.Windows.Forms.Clipboard]::GetImage()',
+    '    if ($img) {',
+    '      $ms = New-Object System.IO.MemoryStream',
+    '      $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)',
+    '      $b64 = [Convert]::ToBase64String($ms.ToArray())',
+    '      $ms.Dispose()',
+    '      $img.Dispose()',
+    "      [Console]::Out.WriteLine('IMG:' + $b64)",
+    '    } else {',
+    "      [Console]::Out.WriteLine('EMPTY')",
+    '    }',
+    '  } else {',
+    "    [Console]::Out.WriteLine('EMPTY')",
+    '  }',
+    '} catch {',
+    "  [Console]::Out.WriteLine('EMPTY')",
+    '}',
+    ''
+  ].join('\n');
+ const b64Script = Buffer.from(psScript, 'utf16le').toString('base64');
+ execFile(
+ 'powershell.exe',
+ ['-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand', b64Script],
+ { windowsHide: true, timeout: 6000, maxBuffer: 25 * 1024 * 1024 },
+ (err, stdout) => {
+ const out = err ? 'EMPTY' : String(stdout || '').trim();
+ let payload = { kind: 'empty' };
+ if (out.startsWith('TEXT:')) {
+ payload = { kind: 'text', text: Buffer.from(out.slice(5), 'base64').toString('utf8') };
+ } else if (out.startsWith('IMG:')) {
+ payload = { kind: 'image', base64: out.slice(4) };
+ }
+ res.writeHead(200, { 'Content-Type': 'application/json' });
+ res.end(JSON.stringify(payload));
+ }
+ );
+ return;
+ }
+
+ if (req.method === 'POST' && req.url === '/api/browser-sync') {
     let body = '';
     req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
@@ -1835,6 +1934,7 @@ async function parkAndCloseChatGpt() {
 
 function attachChatGptPageHandlers(page) {
   if (!page) return;
+  ensureNativeWindowAwake(page).catch(() => {});
   page.on('close', () => {
     activeChatGptPage = null; chatgptContext = null;
     if (chatgptLoginCheckTimer) { clearInterval(chatgptLoginCheckTimer); chatgptLoginCheckTimer = null; }
@@ -2468,6 +2568,7 @@ wss.on('connection', (ws) => {
     }
 
     if (data.action === 'send_prompt') {
+      const myEpoch = ++activePromptEpoch;
       const provider = normalizeProvider(data.provider);
       const MODEL_CHAR_LIMITS = {
         gemini: 250000,
@@ -2486,10 +2587,13 @@ wss.on('connection', (ws) => {
         });
         return;
       }
+      await pendingNewChatOp;
+      if (myEpoch !== activePromptEpoch) return;
       let taskSessionId = currentSessionId;
 
       // If pre-upload is still in flight, wait so we don't upload twice
       await waitStagingIdle(provider, 180000);
+      if (myEpoch !== activePromptEpoch) return;
 
       // ◄◄◄ NEW 1: Enforce provider ↔ session match (no mixing) ►►►
       if (currentSessionId) {
@@ -2579,6 +2683,7 @@ wss.on('connection', (ws) => {
         }
       }
       // ►►► END NEW 2      // ►►► END NEW 2
+      if (myEpoch !== activePromptEpoch) return;
 
         if (provider === 'deepseek') {
           let diag = await diagnoseSession(activePage);
@@ -2808,6 +2913,7 @@ broadcast({ event: 'agent_status', text: tS('captchaWait', 'DeepSeek') });
 
       (async () => {
         try {
+          if (myEpoch !== activePromptEpoch) return;
           await parkOtherProviders(provider);
           setProviderState(provider, 'connected');
 
@@ -2922,7 +3028,7 @@ await sessionStore.appendMessage(currentSessionId, {
           broadcast({ event: 'sessions_list', sessions: updatedList, currentSessionId });
 
           const agent = new CodingAgent(driver, currentTools, async (event, payload) => {
-            
+            if (myEpoch !== activePromptEpoch) return;
             if ((provider === 'deepseek' || provider === 'chatgpt' || provider === 'zai' || provider === 'gemini') && event === 'chat_url_captured' && payload.url) {
               const session = await sessionStore.loadSession(taskSessionId);
               if (session && !session.deepseekUrl) {
@@ -3080,6 +3186,7 @@ await sessionStore.appendMessage(currentSessionId, {
           runningAgent = null;
         } catch (err) {
           runningAgent = null;
+          if (myEpoch !== activePromptEpoch || (err && err.message === 'Task was cancelled by user.')) return;
           console.error('Agent execution error:', err.message);
 
           if (err.code === 'DS_SESSION_EXPIRED' || (err.message && err.message.includes('DS_SESSION_EXPIRED'))) {
@@ -3140,6 +3247,7 @@ await sessionStore.appendMessage(currentSessionId, {
     }
 
     if (data.action === 'stop_task') {
+      activePromptEpoch++;
       preSendCaptchaAborted = true;
       if (runningAgent) {
         runningAgent.stop();
@@ -3160,54 +3268,69 @@ await sessionStore.appendMessage(currentSessionId, {
     }
 
     if (data.action === 'new_chat') {
+      activePromptEpoch++;
+      const myNewChatId = ++activeNewChatId;
+      preSendCaptchaAborted = true;
+
       if (runningAgent) {
+        runningAgent._suppressStopEvent = true;
         runningAgent.stop();
         runningAgent = null;
       }
-
+      pendingPatch = null;
+      pendingCommand = null;
       currentSessionId = null;
 
-      await clearProviderStaging('deepseek').catch(() => {});
-      await clearProviderStaging('gemini').catch(() => {});
-      await clearProviderStaging('chatgpt').catch(() => {});
-      await clearProviderStaging('zai').catch(() => {});
+      const stagedToClean = {};
+      for (const prov of ['deepseek', 'gemini', 'chatgpt', 'zai']) {
+        const st = staging[prov];
+        if (!st) continue;
+        const uploadedNames = Array.from(st.entries.values())
+          .filter(e => e.uploaded)
+          .map(e => e.name);
+        if (uploadedNames.length) stagedToClean[prov] = uploadedNames;
+        clearStagingState(prov);
+      }
 
-       if (activePage && !activePage.isClosed()) {
-         try {
-           const driver = new DeepSeekDriver(activePage);
-           await driver.startNewChat();
-         } catch (e) {
-           console.warn('Driver new chat warning:', e.message);
-         }
-       }
+      const cleanSessions = sessionStore.purgeEmptySessions();
 
-       if (activeGeminiPage && !activeGeminiPage.isClosed()) {
-         try {
-           const gdriver = new GeminiDriver(activeGeminiPage);
-           await gdriver.startNewChat();
-         } catch (e) {
-           console.warn('Gemini new chat warning:', e.message);
-         }
-       }
-
-       if (activeChatGptPage && !activeChatGptPage.isClosed()) {
-         try { await new ChatGptDriver(activeChatGptPage).startNewChat(); }
-         catch (e) { console.warn('ChatGPT new chat warning:', e.message); }
-       }
-
-       if (activeZaiPage && !activeZaiPage.isClosed()) {
-         try { await new ZaiDriver(activeZaiPage).startNewChat(); }
-         catch (e) { console.warn('Z.ai new chat warning:', e.message); }
-       }
-
-      const cleanSessions = await sessionStore.purgeEmptySessions();
-
+      broadcast({ event: 'captcha_required', active: false });
       broadcast({
         event: 'chat_reset',
         sessionId: null,
         sessions: cleanSessions
       });
-      broadcast({ event: 'agent_status', text: 'Ready for new task.' });
+      broadcast({ event: 'agent_status', text: tS('readyForNewTask') });
+
+      const resetAllProviders = async () => {
+        const tasks = [];
+        const resetOne = (prov, page, makeDrv) => {
+          if (!page || page.isClosed()) return;
+          const job = enqueueStaging(prov, async () => {
+            if (myNewChatId !== activeNewChatId) return;
+            if (!page || page.isClosed()) return;
+            const drv = makeDrv(page);
+            if (stagedToClean[prov] && typeof drv.clearStagedMedia === 'function') {
+              await drv.clearStagedMedia(stagedToClean[prov]).catch(() => {});
+            }
+            if (myNewChatId !== activeNewChatId) return;
+            if (!page || page.isClosed()) return;
+            await drv.startNewChat().catch((e) => {
+              console.warn(`${prov} new chat warning:`, e && e.message);
+            });
+          });
+          tasks.push(job);
+        };
+
+        resetOne('deepseek', activePage, (p) => new DeepSeekDriver(p));
+        resetOne('gemini', activeGeminiPage, (p) => new GeminiDriver(p));
+        resetOne('chatgpt', activeChatGptPage, (p) => new ChatGptDriver(p));
+        resetOne('zai', activeZaiPage, (p) => new ZaiDriver(p));
+        await Promise.allSettled(tasks);
+      };
+
+      pendingNewChatOp = pendingNewChatOp.then(resetAllProviders, resetAllProviders);
+      return;
     }
 
     if (data.action === 'stage_attachments') {
@@ -3224,6 +3347,7 @@ await sessionStore.appendMessage(currentSessionId, {
     }
 
      if (data.action === 'load_session') {
+       activeNewChatId++;
        const limit = data.limit || 30;
        const offset = data.offset || 0;
        const sessionData = await sessionStore.loadSession(data.sessionId, limit, offset);
@@ -3250,6 +3374,8 @@ await sessionStore.appendMessage(currentSessionId, {
         // ◄◄◄ NEW: auto-connect the session's own provider in background ►►►
         (async () => {
           try {
+            await pendingNewChatOp;
+            if (currentSessionId !== data.sessionId) return;
             const needsConnect =
               (sessionProvider === 'gemini'   && (!activeGeminiPage || activeGeminiPage.isClosed() || geminiStatus !== 'connected')) ||
               (sessionProvider === 'chatgpt'  && (!activeChatGptPage || activeChatGptPage.isClosed() || chatgptStatus !== 'connected')) ||
@@ -3511,7 +3637,28 @@ await sessionStore.appendMessage(currentSessionId, {
         broadcast({ event: 'terminal_clear' });
         broadcast({ event: 'terminal_prompt', cwd: termCwd, code: 0 });
       }
-      if (data.action === 'open_workspace_explorer') {
+      if (data.action === 'reveal_in_explorer') {
+ if (!currentTools) return;
+ const rel = String(data.filename || '').trim();
+ if (!rel) return;
+ const wsRootR = path.resolve(currentTools.workspaceDir);
+ const fullR = path.resolve(wsRootR, rel);
+ if (fullR !== wsRootR && !fullR.startsWith(wsRootR + path.sep)) return;
+ if (fullR.includes('"')) return;
+ if (process.platform === 'win32') {
+        if (fsSync.existsSync(fullR)) {
+          exec('explorer.exe /select,"' + fullR + '"');
+        } else {
+          const dirR = path.dirname(fullR);
+          const targetR = fsSync.existsSync(dirR) ? dirR : wsRootR;
+          exec('explorer.exe "' + targetR + '"');
+        }
+        logTerminal('Revealed in Explorer: ' + fullR, 'sys');
+ }
+ return;
+ }
+
+ if (data.action === 'open_workspace_explorer') {
         if (currentTools) {
           exec(`explorer.exe "${currentTools.workspaceDir.replace(/\//g, '\\')}"`);
           logTerminal(`Opened workspace in Explorer: ${currentTools.workspaceDir}`, 'sys');

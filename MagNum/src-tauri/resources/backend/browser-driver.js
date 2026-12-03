@@ -918,11 +918,76 @@ try {
         const lastAssistantItem = assistantItemsAfterUser.length ? assistantItemsAfterUser[assistantItemsAfterUser.length - 1] : null;
         const lastAssistantKey = lastAssistantItem ? (lastAssistantItem.getAttribute('data-virtual-list-item-key') || '') : '';
 
-        const MD_SEL = 'p[class*="ds-markdown"], [class*="ds-markdown-paragraph"], pre, [class*="code-block"]';
-        const allNodes = Array.from(document.querySelectorAll(MD_SEL))
-          .filter(el => !inThink(el) && afterThink(el) && notUser(el) && afterLastUser(el) && beforeInput(el) && visible(el));
-        const nodes = allNodes.filter(el => !allNodes.some(o => o !== el && o.contains(el)));
-        let bodyText = nodes.map(n => (n.innerText || n.textContent || '').trim()).filter(Boolean).join('\n');
+        const scopeRoot = lastAssistantItem || document;
+        const filterAnswerEl = (el) =>
+          !inThink(el) && afterThink(el) && notUser(el) && afterLastUser(el) && beforeInput(el) && visible(el);
+
+        const wrapCodeFence = (raw, lang = 'json') => {
+          const s = (raw || '').trim();
+          const maxRun = (s.match(/`+/g) || []).reduce((m, r) => Math.max(m, r.length), 2);
+          const fence = '`'.repeat(Math.max(3, maxRun + 1));
+          return fence + lang + '\n' + s + '\n' + fence;
+        };
+
+        const rawPres = Array.from(scopeRoot.querySelectorAll('pre')).filter(filterAnswerEl);
+        const actionPre = [...rawPres].reverse().find(p =>
+          /["«“]action["»”]\s*:/i.test(p.innerText || p.textContent || '')
+        );
+
+        const extractCleanMdRoot = (root) => {
+          const pieces = [];
+          const walk = (el) => {
+            if (!el || !visible(el) || inThink(el)) return;
+            if (el.matches('pre')) {
+              const codeText = (el.innerText || el.textContent || '').trim();
+              if (codeText) pieces.push(wrapCodeFence(codeText, ''));
+              return;
+            }
+            if (el.matches('.md-code-block, [class*="code-block"]')) {
+              const pre = el.querySelector('pre');
+              if (pre) {
+                const codeText = (pre.innerText || pre.textContent || '').trim();
+                let lang = '';
+                const banner = el.querySelector('[class*="banner"], [class*="info-string"], [class*="header"]');
+                if (banner) {
+                  const firstWord = (banner.innerText || banner.textContent || '').trim().split(/\s+/)[0] || '';
+                  if (/^[a-z0-9_-]{1,20}$/i.test(firstWord) && !/^(copy|download)$/i.test(firstWord)) {
+                    lang = firstWord;
+                  }
+                }
+                if (codeText) pieces.push(wrapCodeFence(codeText, lang));
+                return;
+              }
+            }
+            if (el.matches('p, li, h1, h2, h3, h4, h5, h6, blockquote, table')) {
+              if (!el.querySelector('pre, .md-code-block, [class*="code-block"], p, ul, ol, table')) {
+                const txt = (el.innerText || el.textContent || '').trim();
+                if (txt) pieces.push(txt);
+                return;
+              }
+            }
+            if (el.children && el.children.length > 0) {
+              for (const ch of Array.from(el.children)) walk(ch);
+            } else {
+              const txt = (el.innerText || el.textContent || '').trim();
+              if (txt) pieces.push(txt);
+            }
+          };
+          walk(root);
+          return pieces.join('\n').trim();
+        };
+
+        let bodyText = '';
+        if (actionPre) {
+          bodyText = wrapCodeFence(actionPre.innerText || actionPre.textContent || '', 'json');
+        } else {
+          const mdRootsAll = Array.from(scopeRoot.querySelectorAll('.ds-markdown, .ds-assistant-message-main-content'))
+            .filter(filterAnswerEl);
+          const mdRoots = mdRootsAll.filter(el => !mdRootsAll.some(o => o !== el && o.contains(el)));
+          if (mdRoots.length) {
+            bodyText = mdRoots.map(extractCleanMdRoot).filter(Boolean).join('\n');
+          }
+        }
 
         let hasCodeBlock = false;
         if (lastAssistantItem) {
@@ -933,28 +998,10 @@ try {
         }
 
         if (!bodyText) {
-          const codeBlocks = Array.from(document.querySelectorAll('pre, code, [class*="code-block"]'))
-            .filter(el => visible(el) && afterLastUser(el) && beforeInput(el) && notUser(el) && !inThink(el));
-          const lastCode = codeBlocks[codeBlocks.length - 1];
-          if (lastCode) {
-            const codeText = (lastCode.innerText || '').trim();
-            if (codeText.length > 5) bodyText = codeText;
-          }
-        }
-
-        if (!bodyText) {
-          const responseSelectors = [
-            '[class*="chat-turn"]', '[class*="message-row"]', '[class*="chat-message"]',
-            '[data-message-author-role="assistant"]', '[role="article"]',
-            '.ds-assistant-message-main-content', '.ds-markdown'
-          ];
-          const responseContainers = Array.from(document.querySelectorAll(responseSelectors.join(',')))
-            .filter(el => visible(el) && afterLastUser(el) && beforeInput(el) && notUser(el) && !inThink(el));
-          const lastResponse = responseContainers[responseContainers.length - 1];
-          if (lastResponse) {
-            const respText = (lastResponse.innerText || '').trim();
-            if (respText.length > 5) bodyText = respText;
-          }
+          const MD_SEL = 'p[class*="ds-markdown"], [class*="ds-markdown-paragraph"], pre, [class*="code-block"]';
+          const allNodes = Array.from(document.querySelectorAll(MD_SEL)).filter(filterAnswerEl);
+          const nodes = allNodes.filter(el => !allNodes.some(o => o !== el && o.contains(el)));
+          bodyText = nodes.map(n => (n.innerText || n.textContent || '').trim()).filter(Boolean).join('\n');
         }
 
         const hasBottomActions = Array.from(document.querySelectorAll(
@@ -1384,31 +1431,44 @@ try {
 
     try {
       this._baseline = null;
-      await this.page.keyboard.press(process.platform === 'darwin' ? 'Meta+j' : 'Control+j');
-      await this.page.waitForTimeout(600);
-
-      const isCleanNewChat = await this.page.evaluate(() => {
+      const checkClean = () => this.page.evaluate(() => {
         const onHome = !/\/chat\//i.test(location.pathname);
         const input = document.querySelector('#chat-input, textarea');
         const emptyText = input ? (input.value || '').trim() === '' : false;
         const hasTurns = document.querySelectorAll('[data-virtual-list-item-key], .ds-message').length > 0;
         const hasCards = document.querySelectorAll('.ds-animated-size-item, ._25c7358').length > 0;
         return onHome && emptyText && !hasTurns && !hasCards;
-      });
+      }).catch(() => false);
 
-      if (!isCleanNewChat) {
+      if (await checkClean()) return true;
+
+      await this.page.keyboard.press(process.platform === 'darwin' ? 'Meta+j' : 'Control+j');
+      let isClean = false;
+      const deadline = Date.now() + 1200;
+      while (Date.now() < deadline) {
+        if (await checkClean()) { isClean = true; break; }
+        await this.page.waitForTimeout(80);
+      }
+
+      if (!isClean) {
         let clicked = false;
         const newChatLoc = this.page.locator('div[tabindex="0"], div[role="button"]').filter({ hasText: /new chat/i }).first();
-        if (await newChatLoc.isVisible({ timeout: 500 }).catch(() => false)) {
+        if (await newChatLoc.isVisible({ timeout: 400 }).catch(() => false)) {
           clicked = await this.humanClick(newChatLoc);
+          if (clicked) {
+            const d2 = Date.now() + 1200;
+            while (Date.now() < d2) {
+              if (await checkClean()) { isClean = true; break; }
+              await this.page.waitForTimeout(80);
+            }
+          }
         }
-        if (!clicked) {
+        if (!isClean) {
           await this.page.goto('https://chat.deepseek.com/', { waitUntil: 'domcontentloaded' });
         }
       }
 
       await this.page.waitForSelector('#chat-input, textarea', { timeout: 8000 }).catch(() => {});
-      await this.page.waitForTimeout(1000);
       return true;
     } catch (err) {
       console.error('Error starting new chat:', err.message);
