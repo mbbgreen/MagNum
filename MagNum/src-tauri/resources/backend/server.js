@@ -6,7 +6,7 @@ const fsSync = require('node:fs');
 const http = require('node:http');
 const { exec, execFile, spawn } = require('node:child_process');
 const { WebSocketServer } = require('ws');
-const { launchStealthContext, ensureNativeWindowAwake, usingPatchright } = require('./stealth');
+const { launchStealthContext, ensureNativeWindowAwake, focusPageContent, usingPatchright, resolveChannel } = require('./stealth');
 const ProjectTools = require('./tools');
 const DeepSeekDriver = require('./browser-driver');
 const GeminiDriver = require('./gemini-driver');
@@ -18,7 +18,13 @@ const ZAI_URL = ZaiDriver.ZAI_URL || 'https://chat.z.ai/';
 const ZAI_LOGIN_URL = ZaiDriver.ZAI_LOGIN_URL || 'https://chat.z.ai/auth';
 const AI_STUDIO_NEW_CHAT = GeminiDriver.AI_STUDIO_NEW_CHAT || 'https://aistudio.google.com/prompts/new_chat?model=gemini-3.8-flash';
 const CodingAgent = require('./agent');
+const WebResearchEngine = require('./web-research');
 const sessionStore = require('./session-store');
+
+let chromium = null;
+try { ({ chromium } = require('patchright')); } catch {
+  try { ({ chromium } = require('playwright')); } catch {}
+}
 const editStore = require('./edit-store');
 
 const os = require('node:os');
@@ -30,6 +36,50 @@ const GEMINI_PROFILE_DIR = path.join(DATA_DIR, 'gemini-profile');
 const CHATGPT_PROFILE_DIR = path.join(DATA_DIR, 'chatgpt-profile');
 const ZAI_PROFILE_DIR = path.join(DATA_DIR, 'zai-profile');
 const ATTACH_DIR = path.join(DATA_DIR, 'attachments');
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+let appSettings = {};
+try { appSettings = JSON.parse(fsSync.readFileSync(SETTINGS_FILE, 'utf8')); } catch {}
+if (appSettings.proxyUrl) process.env.MAGNUM_PROXY_URL = String(appSettings.proxyUrl);
+if (appSettings.httpMode) process.env.MAGNUM_HTTP_MODE = String(appSettings.httpMode);
+
+let _researchBrowser = null;
+let _researchCloseTimer = null;
+async function fetchViaHeadlessChromium(url) {
+  try {
+    if (!chromium) return null;
+    const proxyUrl = String(appSettings.proxyUrl || process.env.MAGNUM_PROXY_URL || '').trim();
+    const ch = resolveChannel();
+    const launchOpts = { headless: true, ...(ch ? { channel: ch } : {}) };
+    if (proxyUrl) launchOpts.proxy = { server: proxyUrl };
+    if (!_researchBrowser || !_researchBrowser.isConnected()) {
+      _researchBrowser = await chromium.launch(launchOpts);
+    }
+    if (_researchCloseTimer) clearTimeout(_researchCloseTimer);
+    _researchCloseTimer = setTimeout(async () => {
+      try { if (_researchBrowser) await _researchBrowser.close(); } catch {}
+      _researchBrowser = null;
+    }, 3 * 60 * 1000);
+    const ctx = await _researchBrowser.newContext();
+    try {
+      const page = await ctx.newPage();
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 18000 });
+      await page.waitForTimeout(1500);
+      return {
+        title: await page.title().catch(() => ''),
+        html: await page.content().catch(() => ''),
+        url: page.url()
+      };
+    } finally {
+      await ctx.close().catch(() => {});
+    }
+  } catch {
+    return null;
+  }
+}
+
+const researchEngine = new WebResearchEngine({ browserFallback: fetchViaHeadlessChromium });
+researchEngine.setSettings(appSettings);
+
 const PORT = parseInt(process.env.MAGNUM_BACKEND_PORT || '5454', 10);
 const PORT_FILE = path.join(DATA_DIR, '.backend-port');
 
@@ -103,6 +153,13 @@ function verifyWebSocketUpgrade(req) {
 }
 
 async function scanWorkspaceTree(baseDir, currentRel = '', maxDepth = 6, ignoredList = activeIgnoredList) {
+  if (!currentRel && appSettings.respectGitignore !== false) {
+    try {
+      const gi = await fs.readFile(path.join(baseDir, '.gitignore'), 'utf8');
+      const extra = gi.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#') && !l.startsWith('!')).map(l => l.replace(/^\/+|\/+$/g, ''));
+      ignoredList = Array.from(new Set([...ignoredList, ...extra]));
+    } catch {}
+  }
   const currentFull = path.join(baseDir, currentRel);
   let entries = [];
   try {
@@ -114,7 +171,7 @@ async function scanWorkspaceTree(baseDir, currentRel = '', maxDepth = 6, ignored
   const result = [];
   for (const entry of entries) {
     
-    if (ignoredList.includes(entry.name)) continue;
+    if (ignoredList.some(pat => pat === entry.name || (pat.startsWith('*.') && entry.name.endsWith(pat.slice(1))))) continue;
     
     const entryRel = currentRel ? `${currentRel}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
@@ -296,6 +353,7 @@ const SERVER_STRINGS = {
     zaiSessionExpiredTask: 'Message not sent: Z.ai requires signing in again. Complete sign-in in the opened window, then re-send your message.',
     sessionExpired: 'DeepSeek session expired. The sign-in window is open — sign in again and MagNum will reconnect automatically.',
     sessionExpiredTask: 'Message not sent: DeepSeek requires signing in again. Complete sign-in in the opened window, then re-send your message.',
+    chatInaccessible: (p) => `This chat is no longer accessible on ${p}.`,
     reloginDone: 'DeepSeek login confirmed. You can re-send your message now.',
     finalizing: 'Finalizing connection...',
     readyEngine: (p) => `Ready! ${p} is connected.`,
@@ -365,6 +423,7 @@ const SERVER_STRINGS = {
     zaiSessionExpiredTask: 'پیام ارسال نشد: \u200FZ.ai\u200F به ورود دوباره نیاز دارد. پس از ورود در پنجره بازشده، پیام خود را دوباره بفرستید.',
     sessionExpired: 'نشست \u200FDeepSeek\u200F منقضی شد. پنجره ورود باز شده است؛ دوباره وارد شوید تا اتصال به‌صورت خودکار برقرار شود.',
     sessionExpiredTask: 'پیام ارسال نشد: \u200FDeepSeek\u200F به ورود دوباره نیاز دارد. پس از ورود در پنجره بازشده، پیام خود را دوباره بفرستید.',
+    chatInaccessible: (p) => `این گفتگو دیگر در \u200F${p}\u200F قابل دسترس نیست.`,
     reloginDone: 'ورود دوباره به \u200FDeepSeek\u200F تأیید شد. اکنون می‌توانید پیام خود را دوباره ارسال کنید.',
     finalizing: 'در حال نهایی‌سازی اتصال...',
     readyEngine: (p) => `آماده! اتصال \u200F${p}\u200F برقرار شد.`,
@@ -441,12 +500,14 @@ async function saveLastWorkspace(p) {
   } catch {}
 }
 async function restoreLastWorkspace() {
+  if (appSettings.startupRestore === 'clean') return;
   try {
     const raw = await fs.readFile(LAST_WS_FILE, 'utf-8');
     const { path: p } = JSON.parse(raw);
     if (!p) return;
     await fs.access(p);
     currentTools = new ProjectTools(p, activeIgnoredList);
+    currentTools.setSettings(appSettings);
     currentTools.setLogger((line, kind) => logTerminal(line, kind));
     const tree = await scanWorkspaceTree(p);
     broadcast({ event: 'workspace_loaded', path: p, tree });
@@ -505,9 +566,9 @@ public class Win32 {
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 }
 "@
-$targetPids = (Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${safeProfile}*' } | Select-Object -ExpandProperty ProcessId)
 $found = $false
 for ($i=0; $i -lt 20; $i++) {
+    $targetPids = (Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${safeProfile}*' } | Select-Object -ExpandProperty ProcessId)
     $found = $false
     [Win32]::EnumWindows([Win32+EnumWindowsProc]{
         param($hWnd, $lParam)
@@ -942,8 +1003,6 @@ function extractReadableTextFromHtml(html) {
 
 
 
-const { chromium } = require('playwright');
-
 let cdpBrowser = null;
 
 
@@ -1187,6 +1246,26 @@ async function waitForDeepSeekAuthSettle(page, timeoutMs = 5000) {
     if (!page || page.isClosed()) return { ok: false, status: 'closed', url: '' };
     last = await detectDeepSeekAuthState(page);
     if (last.ok || last.status === 'login_page') return last;
+    await new Promise(r => setTimeout(r, 350));
+  }
+  return last;
+}
+
+async function waitForProviderSettle(checkFn, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = { ok: false, status: 'loading', url: '' };
+  while (Date.now() < deadline) {
+    last = await checkFn();
+    if (
+      last.ok ||
+      last.status === 'closed' ||
+      last.status === 'not_logged_in' ||
+      last.status === 'google_login' ||
+      last.status === 'captcha' ||
+      last.status === 'suspended'
+    ) {
+      return last;
+    }
     await new Promise(r => setTimeout(r, 350));
   }
   return last;
@@ -1775,6 +1854,7 @@ async function _ensureProviderConnectedImpl(provider) {
         chatgptContext.on('page', (p) => {
           setTimeout(() => { try { if (chatgptContext && p !== activeChatGptPage && !p.isClosed()) p.close().catch(() => {}); } catch {} }, 1500);
         });
+        await ensureNativeWindowAwake(activeChatGptPage).catch(() => {});
         if (!/chatgpt\.com/.test(activeChatGptPage.url())) {
           await activeChatGptPage.goto(CHATGPT_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
         }
@@ -1810,6 +1890,7 @@ async function _ensureProviderConnectedImpl(provider) {
         zaiContext.on('page', (p) => {
           setTimeout(() => { try { if (zaiContext && p !== activeZaiPage && !p.isClosed()) p.close().catch(() => {}); } catch {} }, 1500);
         });
+        await ensureNativeWindowAwake(activeZaiPage).catch(() => {});
         if (!/chat\.z\.ai/i.test(activeZaiPage.url())) {
           await activeZaiPage.goto(ZAI_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
         }
@@ -1846,6 +1927,7 @@ async function _ensureProviderConnectedImpl(provider) {
         geminiContext.on('page', (p) => {
           setTimeout(() => { try { if (geminiContext && p !== activeGeminiPage && !p.isClosed()) p.close().catch(() => {}); } catch {} }, 1500);
         });
+        await ensureNativeWindowAwake(activeGeminiPage).catch(() => {});
         if (!activeGeminiPage.url().includes('aistudio.google.com/prompts')) {
           await activeGeminiPage.goto(AI_STUDIO_NEW_CHAT, { waitUntil: 'domcontentloaded', timeout: 20000 });
         }
@@ -2322,6 +2404,7 @@ async function openGeminiBrowserInner() {
         try { if (geminiContext && p !== activeGeminiPage && !p.isClosed()) p.close().catch(() => {}); } catch {}
       }, 1500);
     });
+    await ensureNativeWindowAwake(activeGeminiPage).catch(() => {});
     if (!activeGeminiPage.url().includes('aistudio.google.com/prompts')) {
       await activeGeminiPage.goto(AI_STUDIO_NEW_CHAT, { waitUntil: 'domcontentloaded' });
     }
@@ -2352,6 +2435,17 @@ async function openGeminiBrowserInner() {
   }, 3000);
 }
 
+function resolveWorkspacePath(relPath) {
+  if (!currentTools) return null;
+  const rel = String(relPath || '').trim().replace(/^[\\/]+/, '');
+  if (!rel) return null;
+  const wsRoot = path.resolve(currentTools.workspaceDir);
+  const full = path.resolve(wsRoot, rel);
+  const prefix = wsRoot.endsWith(path.sep) ? wsRoot : wsRoot + path.sep;
+  if (!full.startsWith(prefix)) return null;
+  return { wsRoot, full, rel: path.relative(wsRoot, full).replace(/\\/g, '/') };
+}
+
 wss.on('connection', (ws) => {
   console.log('🔌 MagNum UI connected to Engine');
   
@@ -2364,6 +2458,23 @@ wss.on('connection', (ws) => {
     }
 
     try {
+    if (data.action === 'update_settings' && data.settings && typeof data.settings === 'object') {
+      const prevGi = appSettings.respectGitignore;
+      appSettings = { ...appSettings, ...data.settings };
+      process.env.MAGNUM_PROXY_URL = appSettings.proxyUrl ? String(appSettings.proxyUrl) : '';
+      if (appSettings.httpMode) process.env.MAGNUM_HTTP_MODE = String(appSettings.httpMode);
+      try {
+        fsSync.mkdirSync(DATA_DIR, { recursive: true });
+        fsSync.writeFileSync(SETTINGS_FILE, JSON.stringify(appSettings, null, 2), 'utf8');
+      } catch {}
+      if (currentTools) currentTools.setSettings(appSettings);
+      if (runningAgent) runningAgent.updateSettings(appSettings);
+      researchEngine.setSettings(appSettings);
+      if (currentTools && prevGi !== appSettings.respectGitignore) {
+        const tree = await scanWorkspaceTree(currentTools.workspaceDir).catch(() => null);
+        if (tree) broadcast({ event: 'workspace_loaded', path: currentTools.workspaceDir, tree });
+      }
+    }
     if (data.action === 'login' || data.action === 'open_browser') {
       try {
         await openVisibleBrowser();
@@ -2401,6 +2512,8 @@ wss.on('connection', (ws) => {
           const name = prov === 'gemini' ? 'Gemini' : prov === 'chatgpt' ? 'ChatGPT' : prov === 'zai' ? 'Z.ai' : 'DeepSeek';
           if (page && !page.isClosed()) {
             toggleBrowserVisibility(5, path.basename(dir));
+            page.bringToFront().catch(() => {});
+            focusPageContent(page).catch(() => {});
             broadcast({ event: 'agent_status', text: tS('windowShown', name) });
           } else {
             broadcast({ event: 'agent_status', text: prov === 'chatgpt' ? tS('chatgptNotConnected') : prov === 'gemini' ? tS('geminiNotConnected') : prov === 'zai' ? tS('zaiNotConnected') : tS('closed') });
@@ -2548,6 +2661,7 @@ wss.on('connection', (ws) => {
       try {
          const targetPath = data.path;
          currentTools = new ProjectTools(targetPath, activeIgnoredList);
+        currentTools.setSettings(appSettings);
          currentTools.setLogger((line, kind) => logTerminal(line, kind));
          const tree = await scanWorkspaceTree(targetPath);
 
@@ -2563,8 +2677,192 @@ wss.on('connection', (ws) => {
 
     if (data.action === 'read_file') {
       if (!currentTools) return;
-      const res = await currentTools.readMultipleFiles([data.filename]);
-      broadcast({ event: 'file_content', filename: data.filename, content: res[data.filename] });
+      const resolved = resolveWorkspacePath(data.filename);
+      if (!resolved) {
+        broadcast({ event: 'file_content', filename: String(data.filename || ''), content: '', error: 'Invalid file path' });
+        return;
+      }
+      try {
+        const ext = path.extname(resolved.full).toLowerCase();
+        const IMG_MIMES = {
+          '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+          '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.ico': 'image/x-icon'
+        };
+        const BIN_EXTS = new Set([
+          '.exe', '.dll', '.so', '.dylib', '.bin', '.zip', '.tar', '.gz', '.7z', '.rar',
+          '.pdf', '.woff', '.woff2', '.ttf', '.eot', '.mp3', '.mp4', '.wav', '.avi',
+          '.db', '.sqlite', '.sqlite3', '.pyc', '.class', '.o', '.obj'
+        ]);
+        const buf = await fs.readFile(resolved.full);
+        if (IMG_MIMES[ext]) {
+          const dataUrl = buf.length <= 15 * 1024 * 1024
+            ? `data:${IMG_MIMES[ext]};base64,${buf.toString('base64')}`
+            : null;
+          broadcast({
+            event: 'file_content',
+            filename: resolved.rel,
+            content: '',
+            isBinary: true,
+            isImage: true,
+            imageDataUrl: dataUrl
+          });
+          return;
+        }
+        const hasNullByte = buf.subarray(0, 8192).includes(0);
+        if (BIN_EXTS.has(ext) || hasNullByte) {
+          broadcast({
+            event: 'file_content',
+            filename: resolved.rel,
+            content: '',
+            isBinary: true,
+            isImage: false
+          });
+          return;
+        }
+        broadcast({
+          event: 'file_content',
+          filename: resolved.rel,
+          content: buf.toString('utf8'),
+          isBinary: false
+        });
+      } catch (err) {
+        broadcast({
+          event: 'file_content',
+          filename: resolved.rel,
+          content: '',
+          error: err.message
+        });
+      }
+      return;
+    }
+
+    if (data.action === 'save_file') {
+      const requestId = data.requestId || '';
+      if (!currentTools) {
+        ws.send(JSON.stringify({ event: 'file_save_result', requestId, ok: false, error: 'No workspace open' }));
+        return;
+      }
+      const resolved = resolveWorkspacePath(data.filename);
+      if (!resolved || typeof data.content !== 'string') {
+        ws.send(JSON.stringify({ event: 'file_save_result', requestId, ok: false, filename: String(data.filename || ''), error: 'Invalid path or content' }));
+        return;
+      }
+      try {
+        let text = data.content;
+        try {
+          const existing = await fs.readFile(resolved.full);
+          if (existing.subarray(0, 8192).includes(0)) {
+            ws.send(JSON.stringify({ event: 'file_save_result', requestId, ok: false, filename: resolved.rel, error: 'Cannot overwrite binary file as text' }));
+            return;
+          }
+          const existingStr = existing.toString('utf8');
+          if (existingStr.includes('\r\n') && !text.includes('\r\n')) {
+            text = text.replace(/\n/g, '\r\n');
+          }
+        } catch {}
+        await fs.mkdir(path.dirname(resolved.full), { recursive: true });
+        await fs.writeFile(resolved.full, text, 'utf8');
+        if (typeof currentTools._invalidateCache === 'function') currentTools._invalidateCache();
+        logTerminal(`Saved ${resolved.rel}`, 'out');
+        ws.send(JSON.stringify({ event: 'file_save_result', requestId, ok: true, filename: resolved.rel, content: data.content }));
+        broadcast({ event: 'file_saved', filename: resolved.rel, content: data.content });
+      } catch (err) {
+        ws.send(JSON.stringify({ event: 'file_save_result', requestId, ok: false, filename: resolved.rel, error: err.message }));
+      }
+      return;
+    }
+
+    if (data.action === 'create_workspace_item') {
+      const requestId = data.requestId || '';
+      if (!currentTools) {
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: 'No workspace open' }));
+        return;
+      }
+      const resolved = resolveWorkspacePath(data.filename);
+      if (!resolved) {
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: 'Invalid path' }));
+        return;
+      }
+      try {
+        if (data.isDir) {
+          await fs.mkdir(resolved.full, { recursive: true });
+        } else {
+          let exists = false;
+          try { await fs.access(resolved.full); exists = true; } catch {}
+          if (exists) {
+            ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: `Already exists: ${resolved.rel}` }));
+            return;
+          }
+          await fs.mkdir(path.dirname(resolved.full), { recursive: true });
+          await fs.writeFile(resolved.full, typeof data.content === 'string' ? data.content : '', 'utf8');
+        }
+        if (typeof currentTools._invalidateCache === 'function') currentTools._invalidateCache();
+        const tree = await scanWorkspaceTree(currentTools.workspaceDir);
+        broadcast({ event: 'workspace_loaded', path: currentTools.workspaceDir, tree });
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: true, filename: resolved.rel, isDir: Boolean(data.isDir) }));
+        if (!data.isDir) {
+          broadcast({ event: 'file_content', filename: resolved.rel, content: typeof data.content === 'string' ? data.content : '', isBinary: false });
+        }
+      } catch (err) {
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (data.action === 'rename_workspace_item') {
+      const requestId = data.requestId || '';
+      if (!currentTools) {
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: 'No workspace open' }));
+        return;
+      }
+      const oldRes = resolveWorkspacePath(data.oldPath);
+      const newRes = resolveWorkspacePath(data.newPath);
+      if (!oldRes || !newRes) {
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: 'Invalid path' }));
+        return;
+      }
+      try {
+        let targetExists = false;
+        try { await fs.access(newRes.full); targetExists = true; } catch {}
+        if (targetExists) {
+          ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: `Target already exists: ${newRes.rel}` }));
+          return;
+        }
+        await fs.mkdir(path.dirname(newRes.full), { recursive: true });
+        await fs.rename(oldRes.full, newRes.full);
+        if (typeof currentTools._invalidateCache === 'function') currentTools._invalidateCache();
+        const tree = await scanWorkspaceTree(currentTools.workspaceDir);
+        broadcast({ event: 'workspace_loaded', path: currentTools.workspaceDir, tree });
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: true, oldPath: oldRes.rel, newPath: newRes.rel }));
+        broadcast({ event: 'workspace_item_renamed', oldPath: oldRes.rel, newPath: newRes.rel });
+      } catch (err) {
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: err.message }));
+      }
+      return;
+    }
+
+    if (data.action === 'delete_workspace_item') {
+      const requestId = data.requestId || '';
+      if (!currentTools) {
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: 'No workspace open' }));
+        return;
+      }
+      const resolved = resolveWorkspacePath(data.filename);
+      if (!resolved) {
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: 'Invalid path' }));
+        return;
+      }
+      try {
+        await fs.rm(resolved.full, { recursive: true, force: true });
+        if (typeof currentTools._invalidateCache === 'function') currentTools._invalidateCache();
+        const tree = await scanWorkspaceTree(currentTools.workspaceDir);
+        broadcast({ event: 'workspace_loaded', path: currentTools.workspaceDir, tree });
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: true, filename: resolved.rel }));
+        broadcast({ event: 'workspace_item_deleted', filename: resolved.rel });
+      } catch (err) {
+        ws.send(JSON.stringify({ event: 'workspace_item_result', requestId, ok: false, error: err.message }));
+      }
+      return;
     }
 
     if (data.action === 'send_prompt') {
@@ -2590,6 +2888,7 @@ wss.on('connection', (ws) => {
       await pendingNewChatOp;
       if (myEpoch !== activePromptEpoch) return;
       let taskSessionId = currentSessionId;
+      let chatgptConvUrl = '';
 
       // If pre-upload is still in flight, wait so we don't upload twice
       await waitStagingIdle(provider, 180000);
@@ -2802,6 +3101,21 @@ broadcast({ event: 'agent_status', text: tS('captchaWait', 'DeepSeek') });
       }
 
       
+      const rejectInaccessibleOnSend = async (drv, provName, provId, sessId) => {
+        if (drv && typeof drv.startNewChat === 'function') {
+          await drv.startNewChat().catch(() => {});
+        }
+        broadcast({
+          event: 'session_accessibility',
+          sessionId: sessId,
+          accessible: false,
+          provider: provId,
+          revertUnsent: true
+        });
+        broadcast({ event: 'agent_status', text: tS('chatInaccessible', provName) });
+        broadcast({ event: 'task_stopped', message: tS('chatInaccessible', provName) });
+      };
+
       if (provider === 'deepseek' && currentSessionId) {
         const currentSess = await sessionStore.loadSession(currentSessionId);
         const curUrl = currentSess && currentSess.deepseekUrl ? currentSess.deepseekUrl : '';
@@ -2809,23 +3123,19 @@ broadcast({ event: 'agent_status', text: tS('captchaWait', 'DeepSeek') });
           const driver = new DeepSeekDriver(activePage);
           let isAlive = await driver.checkChatExists(curUrl);
           if (!isAlive) {
-            
             await new Promise(r => setTimeout(r, 1500));
             isAlive = await driver.checkChatExists(curUrl);
           }
+          const authAfter = await detectDeepSeekAuthState(activePage);
+          if (authAfter.status === 'login_page') {
+            await handleDeepSeekSessionExpired('send_prompt_nav');
+            broadcast({ event: 'error', message: tS('sessionExpiredTask') });
+            broadcast({ event: 'task_stopped', message: tS('sessionExpiredTask') });
+            return;
+          }
           if (!isAlive) {
-            await sessionStore.deleteSession(currentSessionId);
-            const updatedSessions = await sessionStore.getSessions();
-            currentSessionId = null;
-            await driver.startNewChat();
-             broadcast({
-               event: 'session_purged_remote',
-               sessionId: currentSess.id,
-               sessions: updatedSessions
-             });
-             broadcast({ event: 'agent_status', text: tS('previousPurged') });
-             broadcast({ event: 'task_stopped', message: 'Previous chat was purged on DeepSeek; task aborted. Send your prompt again.' });
-             return; 
+            await rejectInaccessibleOnSend(driver, 'DeepSeek', 'deepseek', currentSess.id);
+            return;
           }
         }
       }
@@ -2834,14 +3144,16 @@ broadcast({ event: 'agent_status', text: tS('captchaWait', 'DeepSeek') });
         try {
           const currentSess = await sessionStore.loadSession(currentSessionId);
           const curUrl = currentSess && currentSess.deepseekUrl ? currentSess.deepseekUrl : '';
-          if (currentSess && sessionUrlProvider(curUrl) === 'gemini') {
+          if (currentSess && curUrl && sessionUrlProvider(curUrl) === 'gemini') {
             const gdriver = new GeminiDriver(activeGeminiPage);
-            const alive = await gdriver.checkChatExists(curUrl);
+            let alive = await gdriver.checkChatExists(curUrl);
             if (!alive) {
-              currentSess.deepseekUrl = null;
-              await sessionStore.saveSession(currentSess);
-              await gdriver.startNewChat();
-              broadcast({ event: 'agent_status', text: 'Previous Gemini chat no longer exists online — started a fresh Gemini chat (local session kept).' });
+              await new Promise(r => setTimeout(r, 1500));
+              alive = await gdriver.checkChatExists(curUrl);
+            }
+            if (!alive) {
+              await rejectInaccessibleOnSend(gdriver, 'Gemini', 'gemini', currentSess.id);
+              return;
             }
           }
         } catch (e) { console.warn('Gemini pre-send verify warning:', e && e.message); }
@@ -2853,13 +3165,17 @@ broadcast({ event: 'agent_status', text: tS('captchaWait', 'DeepSeek') });
           const curUrl = currentSess && currentSess.deepseekUrl ? currentSess.deepseekUrl : '';
           if (currentSess && sessionUrlProvider(curUrl) === 'chatgpt') {
             const cdriver = new ChatGptDriver(activeChatGptPage);
-            const alive = await cdriver.checkChatExists(curUrl);
+            let alive = await cdriver.checkChatExists(curUrl);
             if (!alive) {
-              currentSess.deepseekUrl = null;
-              await sessionStore.saveSession(currentSess);
-              await cdriver.startNewChat();
-              broadcast({ event: 'agent_status', text: 'Previous ChatGPT chat no longer exists online — started a fresh chat (local session kept).' });
+              await new Promise(r => setTimeout(r, 1500));
+              alive = await cdriver.checkChatExists(curUrl);
             }
+            if (!alive) {
+              await rejectInaccessibleOnSend(cdriver, 'ChatGPT', 'chatgpt', currentSess.id);
+              return;
+            }
+            chatgptConvUrl = curUrl;
+            cdriver.conversationUrl = curUrl;
           }
         } catch (e) { console.warn('ChatGPT pre-send verify warning:', e && e.message); }
       }
@@ -2868,14 +3184,16 @@ broadcast({ event: 'agent_status', text: tS('captchaWait', 'DeepSeek') });
         try {
           const currentSess = await sessionStore.loadSession(currentSessionId);
           const curUrl = currentSess && currentSess.deepseekUrl ? currentSess.deepseekUrl : '';
-          if (currentSess && sessionUrlProvider(curUrl) === 'zai') {
+          if (currentSess && curUrl && sessionUrlProvider(curUrl) === 'zai') {
             const zdriver = new ZaiDriver(activeZaiPage);
-            const alive = await zdriver.checkChatExists(curUrl);
+            let alive = await zdriver.checkChatExists(curUrl);
             if (!alive) {
-              currentSess.deepseekUrl = null;
-              await sessionStore.saveSession(currentSess);
-              await zdriver.startNewChat();
-              broadcast({ event: 'agent_status', text: 'Previous Z.ai chat no longer exists online — started a fresh chat (local session kept).' });
+              await new Promise(r => setTimeout(r, 1500));
+              alive = await zdriver.checkChatExists(curUrl);
+            }
+            if (!alive) {
+              await rejectInaccessibleOnSend(zdriver, 'Z.ai', 'zai', currentSess.id);
+              return;
             }
           }
         } catch (e) { console.warn('Z.ai pre-send verify warning:', e && e.message); }
@@ -2940,6 +3258,7 @@ broadcast({ event: 'agent_status', text: tS('captchaWait', 'DeepSeek') });
               toggleBrowserVisibility(0, path.basename(CHATGPT_PROFILE_DIR));
             }
             selectedDriver = new ChatGptDriver(activeChatGptPage);
+            selectedDriver.conversationUrl = chatgptConvUrl || null;
           } else if (provider === 'zai') {
             if (!activeZaiPage || activeZaiPage.isClosed()) {
               if (!zaiContext) zaiContext = await launchStealthContext(ZAI_PROFILE_DIR, { headless: false });
@@ -3031,7 +3350,7 @@ await sessionStore.appendMessage(currentSessionId, {
             if (myEpoch !== activePromptEpoch) return;
             if ((provider === 'deepseek' || provider === 'chatgpt' || provider === 'zai' || provider === 'gemini') && event === 'chat_url_captured' && payload.url) {
               const session = await sessionStore.loadSession(taskSessionId);
-              if (session && !session.deepseekUrl) {
+              if (session && (!session.deepseekUrl || (provider === 'chatgpt' && session.deepseekUrl !== payload.url))) {
                 session.deepseekUrl = payload.url;
                 if (!session.provider) session.provider = provider;
                 await sessionStore.saveSession(session);
@@ -3061,6 +3380,27 @@ await sessionStore.appendMessage(currentSessionId, {
              }
              if (event === 'agent_message' && payload.action === 'patch_file' && payload.result) {
               broadcast({ event: 'patch_applied', details: payload.result.details || [], successful: payload.result.successful, total: payload.result.total });
+            }
+            if (event === 'agent_message' && payload.action === 'create_file' && payload.result) {
+              const ok = Boolean(payload.result.success);
+              broadcast({
+                event: 'patch_applied',
+                details: [{ file: payload.file, success: ok, message: payload.result.message || payload.result.error || '' }],
+                successful: ok ? 1 : 0,
+                total: 1
+              });
+              if (ok && payload.file) {
+                if (typeof payload.newContent === 'string' && payload.newContent.length <= 2 * 1024 * 1024) {
+                  broadcast({ event: 'file_saved', filename: payload.file, content: payload.newContent });
+                } else {
+                  broadcast({ event: 'file_patched', file: payload.file });
+                }
+                if (payload.isNewFile && currentTools) {
+                  scanWorkspaceTree(currentTools.workspaceDir)
+                    .then(tree => broadcast({ event: 'workspace_loaded', path: currentTools.workspaceDir, tree }))
+                    .catch(() => {});
+                }
+              }
             }
             if (event === 'gemini_rate_limit') {
               geminiRateStrike++;
@@ -3150,7 +3490,7 @@ await sessionStore.appendMessage(currentSessionId, {
               return;
             }
             broadcast({ event, sessionId: taskSessionId, ...payload });
-          }, browserTool);
+          }, browserTool, researchEngine);
 
           runningAgent = agent;
           await agent.run(data.prompt, {
@@ -3166,14 +3506,20 @@ await sessionStore.appendMessage(currentSessionId, {
             isFirstMessage,
             systemPromptSent: !isFirstMessage,
             projectTree,
-            treeUpdate
+            treeUpdate,
+            settings: appSettings
           });
 
           
             const currentUrl = await driver.getChatUrl().catch(() => null);
-            if (currentUrl && (currentUrl.includes('/chat/') || currentUrl.includes('aistudio.google.com/prompts') || currentUrl.includes('chatgpt.com/c/') || currentUrl.includes('chat.z.ai/c/'))) {
+            if (currentUrl && (
+              currentUrl.includes('/chat/') ||
+              (currentUrl.includes('aistudio.google.com/prompts') && !currentUrl.includes('new_chat')) ||
+              currentUrl.includes('chatgpt.com/c/') ||
+              currentUrl.includes('chat.z.ai/c/')
+            )) {
              const session = await sessionStore.loadSession(taskSessionId);
-             if (session && !session.deepseekUrl) {
+             if (session && (!session.deepseekUrl || (provider === 'chatgpt' && session.deepseekUrl !== currentUrl))) {
                session.deepseekUrl = currentUrl;
                if (!session.provider) session.provider = provider;
                await sessionStore.saveSession(session);
@@ -3384,16 +3730,33 @@ await sessionStore.appendMessage(currentSessionId, {
 
             if (needsConnect || activeProvider !== sessionProvider) {
               const provName = sessionProvider === 'gemini' ? 'Gemini' : sessionProvider === 'chatgpt' ? 'ChatGPT' : sessionProvider === 'zai' ? 'Z.ai' : 'DeepSeek';
-              broadcast({ event: 'agent_status', text: `Switching to ${provName} for this chat…` });
+              broadcast({ event: 'agent_status', text: tS('switchingTo', provName) });
               const conn = await ensureProviderConnected(sessionProvider);
-              if (conn.ok) {
-                broadcast({ event: 'agent_status', text: `${provName} connected — ready.` });
+              if (!conn.ok) {
+                broadcast({ event: 'session_accessibility_check_done', sessionId: data.sessionId });
+                return;
               }
+              broadcast({ event: 'agent_status', text: tS('providerReady', provName) });
             }
 
-            if (sessionProvider === 'deepseek' && activePage && !activePage.isClosed()) {
+            if (currentSessionId !== data.sessionId) return;
+
+            const markAccessible = (provId) => {
+              broadcast({ event: 'session_accessibility', sessionId: data.sessionId, accessible: true, provider: provId });
+            };
+            const markInaccessible = async (drv, provName, provId) => {
+              if (drv && typeof drv.startNewChat === 'function') {
+                await drv.startNewChat().catch(() => {});
+              }
+              if (currentSessionId !== data.sessionId) return;
+              broadcast({ event: 'session_accessibility', sessionId: data.sessionId, accessible: false, provider: provId });
+              broadcast({ event: 'agent_status', text: tS('chatInaccessible', provName) });
+            };
+
+            if (sessionProvider === 'deepseek' && deepseekStatus === 'connected' && activePage && !activePage.isClosed()) {
               const authBefore = await detectDeepSeekAuthState(activePage);
               if (authBefore.status === 'login_page') {
+                broadcast({ event: 'session_accessibility_check_done', sessionId: data.sessionId });
                 await handleDeepSeekSessionExpired('load_session');
                 return;
               }
@@ -3406,46 +3769,62 @@ await sessionStore.appendMessage(currentSessionId, {
               }
               const authAfter = await detectDeepSeekAuthState(activePage);
               if (authAfter.status === 'login_page') {
+                broadcast({ event: 'session_accessibility_check_done', sessionId: data.sessionId });
                 await handleDeepSeekSessionExpired('load_session_nav');
                 return;
               }
+              if (currentSessionId !== data.sessionId) return;
               if (!exists) {
-                await sessionStore.deleteSession(data.sessionId);
-                const updated = await sessionStore.getSessions();
-                currentSessionId = null;
-                await driver.startNewChat();
-                broadcast({ event: 'session_purged_remote', sessionId: data.sessionId, sessions: updated });
-                broadcast({ event: 'agent_status', text: tS('previousPurged') });
+                await markInaccessible(driver, 'DeepSeek', 'deepseek');
                 return;
               }
               if (!sessUrl) await driver.startNewChat();
+              markAccessible('deepseek');
               broadcast({ event: 'agent_status', text: tS('chatLoaded') });
-            } else if (sessionProvider === 'gemini' && activeGeminiPage && !activeGeminiPage.isClosed()) {
+            } else if (sessionProvider === 'gemini' && geminiStatus === 'connected' && activeGeminiPage && !activeGeminiPage.isClosed()) {
               const gdriver = new GeminiDriver(activeGeminiPage);
-              const exists = await gdriver.checkChatExists(sessUrl);
-              if (!exists) {
-                const sess = await sessionStore.loadSession(data.sessionId);
-                if (sess) { sess.deepseekUrl = null; await sessionStore.saveSession(sess); }
-                broadcast({ event: 'agent_status', text: 'Gemini chat no longer exists online — local session kept.' });
+              let exists = sessUrl ? await gdriver.checkChatExists(sessUrl) : true;
+              if (sessUrl && !exists) {
+                await new Promise(r => setTimeout(r, 1500));
+                exists = await gdriver.checkChatExists(sessUrl);
               }
-            } else if (sessionProvider === 'chatgpt' && activeChatGptPage && !activeChatGptPage.isClosed()) {
+              if (currentSessionId !== data.sessionId) return;
+              if (!exists) {
+                await markInaccessible(gdriver, 'Gemini', 'gemini');
+                return;
+              }
+              markAccessible('gemini');
+            } else if (sessionProvider === 'chatgpt' && chatgptStatus === 'connected' && activeChatGptPage && !activeChatGptPage.isClosed()) {
               const cdriver = new ChatGptDriver(activeChatGptPage);
-              const exists = sessUrl ? await cdriver.checkChatExists(sessUrl) : true;
-              if (!exists) {
-                const sess = await sessionStore.loadSession(data.sessionId);
-                if (sess) { sess.deepseekUrl = null; await sessionStore.saveSession(sess); }
-                broadcast({ event: 'agent_status', text: 'ChatGPT chat no longer exists online — local session kept.' });
+              let exists = sessUrl ? await cdriver.checkChatExists(sessUrl) : true;
+              if (sessUrl && !exists) {
+                await new Promise(r => setTimeout(r, 1500));
+                exists = await cdriver.checkChatExists(sessUrl);
               }
-            } else if (sessionProvider === 'zai' && activeZaiPage && !activeZaiPage.isClosed()) {
+              if (currentSessionId !== data.sessionId) return;
+              if (!exists) {
+                await markInaccessible(cdriver, 'ChatGPT', 'chatgpt');
+                return;
+              }
+              markAccessible('chatgpt');
+            } else if (sessionProvider === 'zai' && zaiStatus === 'connected' && activeZaiPage && !activeZaiPage.isClosed()) {
               const zdriver = new ZaiDriver(activeZaiPage);
-              const exists = sessUrl ? await zdriver.checkChatExists(sessUrl) : true;
-              if (!exists) {
-                const sess = await sessionStore.loadSession(data.sessionId);
-                if (sess) { sess.deepseekUrl = null; await sessionStore.saveSession(sess); }
-                broadcast({ event: 'agent_status', text: 'Z.ai chat no longer exists online — local session kept.' });
+              let exists = sessUrl ? await zdriver.checkChatExists(sessUrl) : true;
+              if (sessUrl && !exists) {
+                await new Promise(r => setTimeout(r, 1500));
+                exists = await zdriver.checkChatExists(sessUrl);
               }
+              if (currentSessionId !== data.sessionId) return;
+              if (!exists) {
+                await markInaccessible(zdriver, 'Z.ai', 'zai');
+                return;
+              }
+              markAccessible('zai');
+            } else {
+              broadcast({ event: 'session_accessibility_check_done', sessionId: data.sessionId });
             }
           } catch (e) {
+            broadcast({ event: 'session_accessibility_check_done', sessionId: data.sessionId });
             console.warn('Background provider-switch error:', e && e.message);
           }
         })();
@@ -3490,7 +3869,6 @@ await sessionStore.appendMessage(currentSessionId, {
             exists = await driver.checkChatExists(full.deepseekUrl);
           }
           if (!exists) {
-            await sessionStore.deleteSession(sess.id);
             purgedCount++;
           }
         }
@@ -3525,6 +3903,7 @@ await sessionStore.appendMessage(currentSessionId, {
           if (pick.path) {
             try {
               currentTools = new ProjectTools(pick.path, activeIgnoredList);
+        currentTools.setSettings(appSettings);
               currentTools.setLogger((line, kind) => logTerminal(line, kind));
               const tree = await scanWorkspaceTree(pick.path);
               broadcast({ event: 'workspace_loaded', path: pick.path, tree });
@@ -3672,6 +4051,7 @@ await sessionStore.appendMessage(currentSessionId, {
           const p = data.path;
           await fs.access(p);
           currentTools = new ProjectTools(p, activeIgnoredList);
+          if (typeof currentTools.setSettings === 'function') currentTools.setSettings(appSettings);
           if (typeof currentTools.setLogger === 'function') currentTools.setLogger((line, kind) => logTerminal(line, kind));
           const tree = await scanWorkspaceTree(p);
           broadcast({ event: 'workspace_loaded', path: p, tree });
@@ -3688,6 +4068,7 @@ await sessionStore.appendMessage(currentSessionId, {
           const scratchDir = path.join(DATA_DIR, 'scratch', `scratch-${stamp}`);
           await fs.mkdir(scratchDir, { recursive: true });
           currentTools = new ProjectTools(scratchDir, activeIgnoredList);
+        currentTools.setSettings(appSettings);
           if (typeof currentTools.setLogger === 'function') currentTools.setLogger((line, kind) => logTerminal(line, kind));
           const tree = await scanWorkspaceTree(scratchDir);
           broadcast({ event: 'workspace_loaded', path: scratchDir, tree });
@@ -3712,10 +4093,42 @@ await sessionStore.appendMessage(currentSessionId, {
     if (data.action === 'revert_edits') {
       (async () => {
         const ids = Array.isArray(data.editIds) ? data.editIds : [];
-        const details = editStore.getDetails(ids);
+        const details = editStore.getDetails(ids).sort((a, b) => b.id - a.id);
         const results = [];
+        let treeChanged = false;
+
         for (const d of details) {
           if (!currentTools) { results.push({ id: d.id, file: d.file, success: false, message: 'No workspace open' }); continue; }
+
+          if (d.isNew) {
+            const inside = currentTools._isInsideWorkspace(d.file);
+            if (appSettings.externalFileProtection !== false && !inside) {
+              results.push({ id: d.id, file: d.file, success: false, message: 'Path outside workspace' });
+              continue;
+            }
+            const fullPath = path.resolve(currentTools.workspaceDir, d.file);
+            try {
+              await fs.unlink(fullPath);
+            } catch (err) {
+              if (err && err.code !== 'ENOENT') {
+                results.push({ id: d.id, file: d.file, success: false, message: err.message });
+                continue;
+              }
+            }
+            editStore.setStatus([d.id], 'reverted');
+            currentTools._invalidateCache();
+            const rel = inside ? path.relative(currentTools.workspaceDir, fullPath).replace(/\\/g, '/') : d.file;
+            broadcast({ event: 'workspace_item_deleted', filename: rel });
+            treeChanged = true;
+            results.push({ id: d.id, file: d.file, success: true, message: 'Removed newly created file' });
+            continue;
+          }
+
+          if (d.truncated) {
+            results.push({ id: d.id, file: d.file, success: false, message: 'Cannot revert truncated diff' });
+            continue;
+          }
+
           const cur = [];
           const orig = [];
           for (const l of d.diff) {
@@ -3725,10 +4138,49 @@ await sessionStore.appendMessage(currentSessionId, {
           }
           const search = cur.join('\n');
           const replace = orig.join('\n');
-          if (!search && !replace) { results.push({ id: d.id, file: d.file, success: false, message: 'Empty diff' }); continue; }
-          const res = await currentTools.patchFile(d.file, search, replace);
-          if (res.success) editStore.setStatus([d.id], 'reverted');
+
+          if (search === replace) {
+            editStore.setStatus([d.id], 'reverted');
+            results.push({ id: d.id, file: d.file, success: true, message: 'Nothing to revert' });
+            continue;
+          }
+
+          let res;
+          if (!search && replace) {
+            const fullPath = path.resolve(currentTools.workspaceDir, d.file);
+            try {
+              const disk = await fs.readFile(fullPath, 'utf8');
+              if (disk.trim() === '') {
+                await fs.writeFile(fullPath, replace, 'utf8');
+                currentTools._invalidateCache();
+                res = { success: true, message: `Successfully restored ${d.file}` };
+              } else {
+                res = { success: false, error: 'File is no longer empty' };
+              }
+            } catch (err) {
+              res = { success: false, error: err.message };
+            }
+          } else {
+            res = await currentTools.patchFile(d.file, search, replace);
+          }
+
+          if (res.success) {
+            editStore.setStatus([d.id], 'reverted');
+            try {
+              const updatedText = await fs.readFile(path.resolve(currentTools.workspaceDir, d.file), 'utf8');
+              if (updatedText.length <= 2 * 1024 * 1024) {
+                broadcast({ event: 'file_saved', filename: d.file, content: updatedText });
+              }
+            } catch {}
+          }
           results.push({ id: d.id, file: d.file, success: res.success, message: res.message || res.error });
+        }
+
+        if (treeChanged && currentTools) {
+          try {
+            const tree = await scanWorkspaceTree(currentTools.workspaceDir);
+            broadcast({ event: 'workspace_loaded', path: currentTools.workspaceDir, tree });
+          } catch {}
         }
         broadcast({ event: 'edits_reverted', results });
       })();
@@ -3853,12 +4305,12 @@ async function _autoRestoreDefaultProviderImpl(provider) {
           setTimeout(() => { try { if (chatgptContext && p !== activeChatGptPage && !p.isClosed()) p.close().catch(() => {}); } catch {} }, 1500);
         });
         toggleBrowserVisibility(0, path.basename(CHATGPT_PROFILE_DIR));
+        await ensureNativeWindowAwake(activeChatGptPage).catch(() => {});
         if (!/chatgpt\.com/.test(activeChatGptPage.url())) {
           await activeChatGptPage.goto(CHATGPT_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
         }
-        await activeChatGptPage.waitForTimeout(2500);
         toggleBrowserVisibility(0, path.basename(CHATGPT_PROFILE_DIR));
-        const diag = await diagnoseChatGptSession(activeChatGptPage);
+        const diag = await waitForProviderSettle(() => diagnoseChatGptSession(activeChatGptPage), 6000);
         if (diag.ok) {
           chatgptStatus = 'connected'; activeProvider = 'chatgpt'; broadcastProviders();
           broadcast({ event: 'chatgpt_logged_in', message: diag.message });
@@ -3912,12 +4364,12 @@ async function _autoRestoreDefaultProviderImpl(provider) {
           setTimeout(() => { try { if (geminiContext && p !== activeGeminiPage && !p.isClosed()) p.close().catch(() => {}); } catch {} }, 1500);
         });
         toggleBrowserVisibility(0, path.basename(GEMINI_PROFILE_DIR));
+        await ensureNativeWindowAwake(activeGeminiPage).catch(() => {});
         if (!activeGeminiPage.url().includes('aistudio.google.com/prompts')) {
           await activeGeminiPage.goto(AI_STUDIO_NEW_CHAT, { waitUntil: 'domcontentloaded', timeout: 20000 });
         }
-        await activeGeminiPage.waitForTimeout(2500);
         toggleBrowserVisibility(0, path.basename(GEMINI_PROFILE_DIR));
-        const diag = await diagnoseGeminiSession(activeGeminiPage);
+        const diag = await waitForProviderSettle(() => diagnoseGeminiSession(activeGeminiPage), 6000);
         if (diag.ok) {
           geminiStatus = 'connected'; activeProvider = 'gemini'; broadcastProviders();
           broadcast({ event: 'gemini_logged_in', message: diag.message });
@@ -3969,12 +4421,12 @@ async function _autoRestoreDefaultProviderImpl(provider) {
           setTimeout(() => { try { if (zaiContext && p !== activeZaiPage && !p.isClosed()) p.close().catch(() => {}); } catch {} }, 1500);
         });
         toggleBrowserVisibility(0, path.basename(ZAI_PROFILE_DIR));
+        await ensureNativeWindowAwake(activeZaiPage).catch(() => {});
         if (!/chat\.z\.ai/i.test(activeZaiPage.url())) {
           await activeZaiPage.goto(ZAI_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
         }
-        await activeZaiPage.waitForTimeout(2500);
         toggleBrowserVisibility(0, path.basename(ZAI_PROFILE_DIR));
-        const diag = await diagnoseZaiSession(activeZaiPage);
+        const diag = await waitForProviderSettle(() => diagnoseZaiSession(activeZaiPage), 6000);
         if (diag.ok) {
           zaiStatus = 'connected'; activeProvider = 'zai'; broadcastProviders();
           broadcast({ event: 'zai_logged_in', message: diag.message });
@@ -4013,11 +4465,12 @@ async function _autoRestoreDefaultProviderImpl(provider) {
       activePage = await consolidateProviderTabs(browserContext, 'chat.deepseek.com');
       attachDeepSeekPageHandlers(activePage);
       toggleBrowserVisibility(0);
+      await ensureNativeWindowAwake(activePage).catch(() => {});
       if (!activePage.url().includes('chat.deepseek.com')) {
         await activePage.goto('https://chat.deepseek.com/', { waitUntil: 'domcontentloaded' });
       }
       await waitForDeepSeekAuthSettle(activePage, 5000);
-      toggleBrowserVisibility(0);
+      await focusPageContent(activePage).catch(() => {});
     } catch (err) {
       console.error('DeepSeek auto-restore error:', err.message);
       try { if (browserContext) await browserContext.close(); } catch {}

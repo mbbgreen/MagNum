@@ -252,7 +252,6 @@ fn handle_silent_mode(args: &[String]) -> bool {
         return false;
     }
 
-    
     let mut target_dir = None;
     for arg in args {
         if arg.starts_with("/D=") || arg.starts_with("/d=") {
@@ -271,20 +270,39 @@ fn handle_silent_mode(args: &[String]) -> bool {
 
     let target_path = PathBuf::from(&target_path_str);
 
-    
+    if get_app_mode() == "uninstall" {
+        kill_running_processes();
+        if let Some(d) = dirs::desktop_dir() { let _ = fs::remove_file(d.join("MagNum.lnk")); }
+        if let Some(d) = dirs::data_dir() { let _ = fs::remove_file(d.join("Microsoft\\Windows\\Start Menu\\Programs\\MagNum.lnk")); }
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(k) = hkcu.open_subkey_with_flags("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_WRITE) {
+            let _ = k.delete_subkey_all("MagNum");
+        }
+        if target_path.exists() {
+            for _ in 0..5 {
+                if fs::remove_dir_all(&target_path).is_ok() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+        std::process::exit(0);
+    }
+
     kill_running_processes();
 
-    
     if let Err(e) = extract_payload(&target_path, None) {
         eprintln!("Silent extraction failed: {}", e);
         std::process::exit(1);
+    }
+
+    // آپدیت کردن uninstall.exe هنگام آپدیت خودکار
+    if let Ok(cur) = std::env::current_exe() {
+        let _ = fs::copy(&cur, target_path.join("uninstall.exe"));
     }
 
     let exe_path = target_path.join("magnum.exe");
     let _ = create_shortcuts(&exe_path);
     let _ = register_uninstall(&target_path, &exe_path);
 
-    
     let no_launch = args.iter().any(|a| a == "--no-launch");
     if !no_launch && exe_path.exists() {
         let _ = Command::new(&exe_path)

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { ChatMessage, FileNode, SessionMeta, RightPanelTab, Attachment, EditSummary, EditDetail } from '../types';
+import { ChatMessage, FileNode, SessionMeta, RightPanelTab, Attachment, EditSummary, EditDetail, FileContentMeta } from '../types';
 import { Language } from '../i18n/translations';
 import { embeddedBrowser } from '../utils/embeddedBrowser';
 import {
@@ -8,6 +8,7 @@ import {
   unstageAttachment as unstageAtt, onLiveAttachmentsChange
 } from '../utils/attachmentStaging';
 import { getModelCharLimit, getProviderDisplayName } from '../utils/providerLimits';
+import { loadAppSettings } from '../utils/appSettings';
 
 const PROVIDER_IDS = ['deepseek', 'gemini', 'chatgpt', 'zai'] as const;
 type ProviderId = typeof PROVIDER_IDS[number];
@@ -57,9 +58,17 @@ async function getWsToken(port: number): Promise<string> {
   throw new Error('Could not obtain WebSocket token');
 }
 
-export function useMagNumSocket(onOpenRightTab: (tab: RightPanelTab) => void, lang: Language = 'en') {
+export type AgentRunNotice = { type: 'task_finished' | 'task_stopped' | 'error' | 'approval' | 'captcha'; message?: string };
+
+export function useMagNumSocket(
+  onOpenRightTab: (tab: RightPanelTab) => void,
+  lang: Language = 'en',
+  onRunNotice?: (ev: AgentRunNotice) => void
+) {
   const langRef = useRef<Language>(lang);
   useEffect(() => { langRef.current = lang; }, [lang]);
+  const onRunNoticeRef = useRef(onRunNotice);
+  useEffect(() => { onRunNoticeRef.current = onRunNotice; }, [onRunNotice]);
   const [ws, setWs] = useState<WebSocket | null>(null);
   const sendActionRef = useRef<(action: string, payload?: Record<string, any>) => void>(() => {});
   useEffect(() => {
@@ -71,6 +80,8 @@ export function useMagNumSocket(onOpenRightTab: (tab: RightPanelTab) => void, la
   const [fileTree, setFileTree] = useState<FileNode[]>([]);
   const [selectedFileName, setSelectedFileName] = useState('');
   const [selectedFileContent, setSelectedFileContent] = useState<string | null>(null);
+  const [fileMetaMap, setFileMetaMap] = useState<Record<string, FileContentMeta>>({});
+  const wsReqPending = useRef(new Map<string, (res: any) => void>());
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streamingState, setStreamingState] = useState<{ text?: string; thought?: string; action?: string | null } | null>(null);
   const streamingTextRef = useRef<string>('');
@@ -80,6 +91,9 @@ const lastErrorRef = useRef<{ text: string; ts: number }>({ text: '', ts: 0 });
   const [agentStatus, setAgentStatus] = useState<string>('');
 const [networkRetry, setNetworkRetry] = useState<{ attempt: number; max: number } | null>(null);
   const [captchaRequired, setCaptchaRequired] = useState<string | null>(null);
+  const [inaccessibleChat, setInaccessibleChat] = useState<{ sessionId: string; provider: ProviderId } | null>(null);
+  const [isRecheckingChat, setIsRecheckingChat] = useState(false);
+  const pendingOptimisticMsgIdRef = useRef<string | null>(null);
   const [isDeepThink, setIsDeepThink] = useState(readDeepThinkDefault);
   const [selectedProvider, setSelectedProvider] = useState<ProviderId>(readDefaultProvider);
   const [defaultProvider, setDefaultProviderState] = useState<ProviderId>(readDefaultProvider);
@@ -143,6 +157,12 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
   }, [currentSessionId]);
 
   useEffect(() => {
+    if (!isRecheckingChat) return;
+    const t = setTimeout(() => setIsRecheckingChat(false), 25000);
+    return () => clearTimeout(t);
+  }, [isRecheckingChat]);
+
+  useEffect(() => {
     let socket: WebSocket | null = null;
     let retries = 0;
     let disposed = false; 
@@ -189,6 +209,11 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
           : 'deepseek';
         socket?.send(JSON.stringify({ action: 'set_default_provider', provider: defProvider }));
         socket?.send(JSON.stringify({ action: 'set_language', lang }));
+        socket?.send(JSON.stringify({ action: 'update_settings', settings: loadAppSettings() }));
+        try {
+          const savedIgn = JSON.parse(localStorage.getItem('magnum_ignored_list') || 'null');
+          if (Array.isArray(savedIgn)) socket?.send(JSON.stringify({ action: 'update_ignored_list', ignored: savedIgn }));
+        } catch {}
         socket?.send(JSON.stringify({ action: 'set_chatgpt_think', enabled: localStorage.getItem('magnum_chatgpt_think') !== '0' }));
         socket?.send(JSON.stringify({ action: 'set_deep_think', enabled: localStorage.getItem('magnum_deepseek_deepthink') !== '0' }));
         socket?.send(JSON.stringify({ action: 'set_thinking_level', level: localStorage.getItem('magnum_gemini_thinking') || 'medium' }));
@@ -226,6 +251,9 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             }
             break;
           case 'chat_reset': {
+            setInaccessibleChat(null);
+            setIsRecheckingChat(false);
+            pendingOptimisticMsgIdRef.current = null;
             setSessions(data.sessions || []);
             let shouldClear = true;
             if (pendingResetCountRef.current > 0) {
@@ -258,6 +286,8 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             const sid = data.session?.id || null;
             if (sid) ignoredSessionIdsRef.current.delete(sid);
             currentSessionIdRef.current = sid;
+            setInaccessibleChat(prev => (prev && prev.sessionId === sid ? prev : null));
+            pendingOptimisticMsgIdRef.current = null;
             setCurrentSessionId(sid);
             setMessages(resolveAtts(data.session?.messages || []));
             if (data.session?.provider) {
@@ -281,8 +311,44 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             break;
           case 'file_content':
             setSelectedFileName(data.filename);
-            setSelectedFileContent(data.content);
+            setSelectedFileContent(typeof data.content === 'string' ? data.content : '');
+            setFileMetaMap(prev => ({
+              ...prev,
+              [data.filename]: {
+                isBinary: Boolean(data.isBinary),
+                isImage: Boolean(data.isImage),
+                imageDataUrl: data.imageDataUrl ?? null,
+                error: data.error
+              }
+            }));
             onOpenRightTab('files');
+            break;
+          case 'file_save_result':
+          case 'workspace_item_result': {
+            const fn = wsReqPending.current.get(data.requestId);
+            if (fn) {
+              wsReqPending.current.delete(data.requestId);
+              fn(data);
+            }
+            break;
+          }
+          case 'file_saved':
+            if (data.filename && data.filename === selectedFileNameRef.current && typeof data.content === 'string') {
+              setSelectedFileContent(data.content);
+            }
+            window.dispatchEvent(new CustomEvent('magnum:file-external-update', {
+              detail: { filename: data.filename, content: data.content }
+            }));
+            break;
+          case 'workspace_item_renamed':
+            window.dispatchEvent(new CustomEvent('magnum:workspace-item-renamed', {
+              detail: { oldPath: data.oldPath, newPath: data.newPath }
+            }));
+            break;
+          case 'workspace_item_deleted':
+            window.dispatchEvent(new CustomEvent('magnum:workspace-item-deleted', {
+              detail: { filename: data.filename }
+            }));
             break;
           case 'agent_status':
             setAgentStatus(data.text);
@@ -302,6 +368,7 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
           case 'captcha_required': {
             if (data.active) {
               setCaptchaRequired(typeof data.message === 'string' ? data.message : '');
+              onRunNoticeRef.current?.({ type: 'captcha', message: typeof data.message === 'string' ? data.message : '' });
             } else {
               setCaptchaRequired(null);
               import('@tauri-apps/api/window')
@@ -326,7 +393,7 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             setStreamingState(null);
             break;
           case 'agent_message':
-            
+            pendingOptimisticMsgIdRef.current = null;
             if (data.sessionId && (ignoredSessionIdsRef.current.has(data.sessionId) || (currentSessionIdRef.current && data.sessionId !== currentSessionIdRef.current))) {
               console.log('Skipping background message for inactive view:', data.sessionId);
               break;
@@ -385,17 +452,22 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             if (data.sessionId && (ignoredSessionIdsRef.current.has(data.sessionId) || (currentSessionIdRef.current && data.sessionId !== currentSessionIdRef.current))) {
               break;
             }
+            pendingOptimisticMsgIdRef.current = null;
             setIsRunning(false);
             setAgentStatus('');
             setStreamingState(null);
             setNetworkRetry(null);
             setCaptchaRequired(null);
+            onRunNoticeRef.current?.({ type: data.event });
             break;
           case 'error': {
             const errText = String(data.message || '');
             const now = Date.now();
             if (errText === lastErrorRef.current.text && now - lastErrorRef.current.ts < 2000) break;
             lastErrorRef.current = { text: errText, ts: now };
+            onRunNoticeRef.current?.({ type: 'error', message: errText });
+            pendingOptimisticMsgIdRef.current = null;
+            setIsRecheckingChat(false);
             setIsRunning(false);
             setAgentStatus('');
             setStreamingState(null);
@@ -468,13 +540,56 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             break;
           case 'patch_applied':
             setPatchHistory(prev => [...prev, ...(data.details || []).map((d: any) => ({ ...d, ts: Date.now() }))].slice(-60));
+            if (Array.isArray(data.details)) {
+              for (const d of data.details) {
+                if (d.success && d.file) {
+                  window.dispatchEvent(new CustomEvent('magnum:file-dirty-refresh', { detail: { filename: d.file } }));
+                }
+              }
+            }
             break;
           case 'diagnostic_result':
             setDiagnosticResult(data);
             if (data.ok) setConnectionStatus('connected');
             else if (data.status === 'closed') setConnectionStatus('disconnected');
             break;
+          case 'session_accessibility': {
+            const sid = data.sessionId || null;
+            if (sid && currentSessionIdRef.current && sid !== currentSessionIdRef.current) break;
+            setIsRecheckingChat(false);
+            if (data.accessible === false) {
+              if (data.revertUnsent && pendingOptimisticMsgIdRef.current) {
+                const dropId = pendingOptimisticMsgIdRef.current;
+                pendingOptimisticMsgIdRef.current = null;
+                setMessages(prev => prev.filter(m => m.id !== dropId));
+              }
+              setIsRunning(false);
+              setStreamingState(null);
+              setNetworkRetry(null);
+              setCaptchaRequired(null);
+              const prov: ProviderId =
+                data.provider === 'gemini' ? 'gemini'
+                : data.provider === 'chatgpt' ? 'chatgpt'
+                : data.provider === 'zai' ? 'zai'
+                : 'deepseek';
+              setInaccessibleChat({
+                sessionId: sid || currentSessionIdRef.current || '',
+                provider: prov
+              });
+            } else {
+              setInaccessibleChat(null);
+            }
+            break;
+          }
+          case 'session_accessibility_check_done': {
+            const sid = data.sessionId || null;
+            if (!sid || !currentSessionIdRef.current || sid === currentSessionIdRef.current) {
+              setIsRecheckingChat(false);
+            }
+            break;
+          }
           case 'session_purged_remote':
+            setIsRecheckingChat(false);
             setSessions(data.sessions || []);
             setCurrentSessionId(null);
             setMessages([]);
@@ -488,6 +603,7 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
             setAgentStatus(data.message || 'Sync completed.');
             break;
           case 'login_browser_opened':
+            setIsRecheckingChat(false);
             setAgentStatus(data.message || 'Browser window is open.');
             if (data.provider === 'gemini') setProvidersStatus({ deepseek: 'disconnected', gemini: 'connecting', chatgpt: 'disconnected', zai: 'disconnected' });
             else if (data.provider === 'chatgpt') setProvidersStatus({ deepseek: 'disconnected', gemini: 'disconnected', chatgpt: 'connecting', zai: 'disconnected' });
@@ -546,10 +662,12 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
           case 'patch_proposed':
             setPendingPatches(Array.isArray(data.summaries) ? data.summaries : []);
             onOpenRightTab('changes');
+            onRunNoticeRef.current?.({ type: 'approval' });
             break;
           case 'command_proposed':
             setPendingCommand(typeof data.command === 'string' ? data.command : null);
             onOpenRightTab('changes');
+            onRunNoticeRef.current?.({ type: 'approval' });
             break;
           case 'command_result':
             setPendingCommand(null);
@@ -564,6 +682,13 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
           case 'edits_reverted': {
             const okIds = (data.results || []).filter((r: any) => r.success).map((r: any) => Number(r.id));
             if (okIds.length) setRevertedEditIds(prev => Array.from(new Set([...prev, ...okIds])));
+            if (Array.isArray(data.results)) {
+              for (const r of data.results) {
+                if (r.success && r.file) {
+                  window.dispatchEvent(new CustomEvent('magnum:file-dirty-refresh', { detail: { filename: r.file } }));
+                }
+              }
+            }
             break;
           }
           case 'folder_dialog_failed':
@@ -582,6 +707,7 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
       };
       socket.onclose = () => {
         if (disposed) return; 
+        setIsRecheckingChat(false);
         setConnectionStatus('disconnected');
         setIsRunning(false);
         setAgentStatus(
@@ -608,6 +734,9 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
 
   const sendAction = useCallback((action: string, payload: Record<string, any> = {}) => {
     if (action === 'new_chat') {
+      setInaccessibleChat(null);
+      setIsRecheckingChat(false);
+      pendingOptimisticMsgIdRef.current = null;
       pendingResetCountRef.current += 1;
       actedAfterResetRef.current = false;
       streamingTextRef.current = '';
@@ -664,6 +793,8 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
   const loadSession = useCallback((id: string) => {
     if (pendingResetCountRef.current > 0) actedAfterResetRef.current = true;
     ignoredSessionIdsRef.current.delete(id);
+    setInaccessibleChat(prev => (prev && prev.sessionId === id ? prev : null));
+    setIsRecheckingChat(false);
     currentSessionIdRef.current = id;
     sendAction('load_session', { sessionId: id });
     const s = sessions.find(x => x.id === id);
@@ -745,6 +876,7 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
     }
     if (pendingResetCountRef.current > 0) actedAfterResetRef.current = true;
     const userMsgId = Math.random().toString(36).substring(2, 9);
+    pendingOptimisticMsgIdRef.current = userMsgId;
     setMessages(prev => [...prev, {
       id: userMsgId,
       role: 'user',
@@ -800,6 +932,12 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
     });
   }, [ws]);
 
+  const recheckChatAccessibility = useCallback(() => {
+    if (!currentSessionIdRef.current) return;
+    setIsRecheckingChat(true);
+    sendAction('load_session', { sessionId: currentSessionIdRef.current });
+  }, [sendAction]);
+
   const getBackendAuth = useCallback(() => authConnRef.current, []);
 
   const downloadWorkspaceFile = useCallback(async (filename: string) => {
@@ -821,12 +959,41 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
   } catch {}
   }, []);
 
+  const sendWsRequest = useCallback((action: string, payload: Record<string, any> = {}): Promise<any> => {
+    return new Promise((resolve) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        resolve({ ok: false, error: 'Engine disconnected' });
+        return;
+      }
+      const requestId = Math.random().toString(36).slice(2, 10);
+      const timer = setTimeout(() => {
+        wsReqPending.current.delete(requestId);
+        resolve({ ok: false, error: 'Request timed out' });
+      }, 15000);
+      wsReqPending.current.set(requestId, (d: any) => { clearTimeout(timer); resolve(d); });
+      ws.send(JSON.stringify({ action, ...payload, requestId }));
+    });
+  }, [ws]);
+
+  const saveFile = useCallback((filename: string, content: string) =>
+    sendWsRequest('save_file', { filename, content }), [sendWsRequest]);
+
+  const createWorkspaceItem = useCallback((filename: string, isDir: boolean, content = '') =>
+    sendWsRequest('create_workspace_item', { filename, isDir, content }), [sendWsRequest]);
+
+  const renameWorkspaceItem = useCallback((oldPath: string, newPath: string) =>
+    sendWsRequest('rename_workspace_item', { oldPath, newPath }), [sendWsRequest]);
+
+  const deleteWorkspaceItem = useCallback((filename: string) =>
+    sendWsRequest('delete_workspace_item', { filename }), [sendWsRequest]);
+
   return {
   accountInfo,
     activeWorkspace,
     fileTree,
     selectedFileName,
     selectedFileContent,
+    fileMetaMap,
     messages,
     streamingState,
     isRunning,
@@ -881,8 +1048,15 @@ const currentSessionIdRef = useRef<string | null>(currentSessionId);
     setFolderPickerOpen,
     folderPickerNotice,
     setFolderPickerNotice,
+    inaccessibleChat,
+    isRecheckingChat,
+    recheckChatAccessibility,
     browseDir,
     getBackendAuth,
     downloadWorkspaceFile,
+    saveFile,
+    createWorkspaceItem,
+    renameWorkspaceItem,
+    deleteWorkspaceItem,
     };
     }

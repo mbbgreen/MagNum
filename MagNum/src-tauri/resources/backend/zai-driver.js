@@ -649,6 +649,7 @@ try {
       if (await isComposedReady()) return true;
     } else {
       // 1) Preferred: genuine OS clipboard + Ctrl+V paste (fires native trusted paste + insertFromPaste)
+      await input.focus().catch(() => {});
       const pasted = await this._pasteViaOsClipboard(full);
       if (pasted && await isComposedReady()) return true;
 
@@ -1264,20 +1265,50 @@ try {
 
   async checkChatExists(targetUrl) {
     if (!this.page || this.page.isClosed()) return true;
-    if (!targetUrl || !targetUrl.includes('chat.z.ai/c/')) return false;
+    if (!targetUrl) return true;
+    if (!targetUrl.includes('chat.z.ai/c/')) return false;
     try {
-      if (this.page.url() !== targetUrl) {
+      const norm = (u) => String(u || '').split('?')[0].split('#')[0].replace(/\/+$/, '');
+      if (norm(this.page.url()) !== norm(targetUrl)) {
         await this.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
-        await this.page.waitForTimeout(1500);
       }
-      const url = this.page.url();
-      if (/\/auth(\/|$)/i.test(url)) return true;
-      if (!url.includes('/c/')) return false;
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline) {
+        if (this.page.isClosed()) return true;
+        const url = this.page.url();
+        if (/\/auth(\/|$)/i.test(url)) return true;
+        if (!url.includes('/c/')) return false;
+        const st = await this.page.evaluate((compSel) => {
+          const guestAttr = document.querySelector('#chat-container')?.getAttribute('data-guest');
+          if (guestAttr === 'true') return { needLogin: true };
+          const turns = document.querySelectorAll('#messages-container .chat-assistant, #messages-container .user-message').length;
+          const clone = document.body ? document.body.cloneNode(true) : null;
+          if (clone) {
+            clone.querySelectorAll('#messages-container .chat-assistant, #messages-container .user-message, pre, code').forEach(el => el.remove());
+          }
+          const chromeHead = ((clone && clone.innerText) || '').slice(0, 1500);
+          const notFound = /chat not found|conversation not found|doesn't exist|does not exist|page not found|permission denied|404/i.test(chromeHead);
+          return { needLogin: false, turns, notFound, hasComposer: !!document.querySelector(compSel) };
+        }, COMPOSER_SEL).catch(() => null);
+        if (st) {
+          if (st.needLogin) return true;
+          if (st.notFound && st.turns === 0) return false;
+          if (st.turns > 0) return true;
+        }
+        await this.page.waitForTimeout(350);
+      }
+      const finalUrl = this.page.url();
+      if (/\/auth(\/|$)/i.test(finalUrl)) return true;
+      if (!finalUrl.includes('/c/')) return false;
       return await this.page.evaluate((compSel) => {
-        const head = (document.body ? document.body.innerText : '').slice(0, 1200);
-        if (/chat not found|conversation not found|doesn't exist|page not found|404/i.test(head)) return false;
+        const clone = document.body ? document.body.cloneNode(true) : null;
+        if (clone) {
+          clone.querySelectorAll('#messages-container .chat-assistant, #messages-container .user-message, pre, code').forEach(el => el.remove());
+        }
+        const chromeHead = ((clone && clone.innerText) || '').slice(0, 1500);
+        if (/chat not found|conversation not found|doesn't exist|does not exist|page not found|permission denied|404/i.test(chromeHead)) return false;
         return !!document.querySelector(compSel);
-      }, COMPOSER_SEL);
+      }, COMPOSER_SEL).catch(() => true);
     } catch {
       return true;
     }

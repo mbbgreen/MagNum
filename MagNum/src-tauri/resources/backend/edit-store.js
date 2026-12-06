@@ -8,7 +8,7 @@ const BASE_DIR = process.env.MAGNUM_DATA_DIR ||
 const DB_FILE = path.join(BASE_DIR, 'edits.db');
 
 const MAX_MATRIX_CELLS = 400000;
-const MAX_STORED_DIFF_LINES = 400;
+const MAX_STORED_DIFF_LINES = 1500;
 
 let db = null;
 let memTable = null;
@@ -45,44 +45,89 @@ function ensure() {
         deleted INTEGER NOT NULL DEFAULT 0,
         diff TEXT,
         truncated INTEGER NOT NULL DEFAULT 0,
+        is_new INTEGER NOT NULL DEFAULT 0,
         ts INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_edits_message ON edits(message_id);
       CREATE INDEX IF NOT EXISTS idx_edits_session ON edits(session_id, id);
     `);
+    try {
+      db.prepare('SELECT is_new FROM edits LIMIT 1').get();
+    } catch {
+      try { db.exec('ALTER TABLE edits ADD COLUMN is_new INTEGER NOT NULL DEFAULT 0'); } catch {}
+    }
   } else {
     memTable = new Map();
   }
 }
 
+function splitDiffLines(val) {
+  if (val == null || val === '') return [];
+  const norm = String(val).replace(/\r\n/g, '\n');
+  const trimmed = norm.endsWith('\n') ? norm.slice(0, -1) : norm;
+  return trimmed.split('\n');
+}
+
 function computeDiff(search, replace) {
-  const a = String(search || '').split('\n');
-  const b = String(replace || '').split('\n');
+  const a = splitDiffLines(search);
+  const b = splitDiffLines(replace);
   const n = a.length, m = b.length;
+
   let lines;
-  if ((n + 1) * (m + 1) > MAX_MATRIX_CELLS) {
-    lines = [];
-    for (const t of a) lines.push({ type: 'del', text: t });
-    for (const t of b) lines.push({ type: 'add', text: t });
+  if (n === 0) {
+    lines = b.map(t => ({ type: 'add', text: t }));
+  } else if (m === 0) {
+    lines = a.map(t => ({ type: 'del', text: t }));
   } else {
-    const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
-    for (let i = n - 1; i >= 0; i--)
-      for (let j = m - 1; j >= 0; j--)
-        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    lines = [];
-    let i = 0, j = 0;
-    while (i < n && j < m) {
-      if (a[i] === b[j]) { lines.push({ type: 'ctx', text: a[i] }); i++; j++; }
-      else if (dp[i + 1][j] >= dp[i][j + 1]) { lines.push({ type: 'del', text: a[i] }); i++; }
-      else { lines.push({ type: 'add', text: b[j] }); j++; }
+    let prefix = 0;
+    while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
+
+    let suffix = 0;
+    while (
+      suffix < (n - prefix) &&
+      suffix < (m - prefix) &&
+      a[n - 1 - suffix] === b[m - 1 - suffix]
+    ) {
+      suffix++;
     }
-    while (i < n) lines.push({ type: 'del', text: a[i++] });
-    while (j < m) lines.push({ type: 'add', text: b[j++] });
+
+    const midA = a.slice(prefix, n - suffix);
+    const midB = b.slice(prefix, m - suffix);
+    const mn = midA.length, mm = midB.length;
+    const middle = [];
+
+    if (mn === 0) {
+      for (const t of midB) middle.push({ type: 'add', text: t });
+    } else if (mm === 0) {
+      for (const t of midA) middle.push({ type: 'del', text: t });
+    } else if ((mn + 1) * (mm + 1) > MAX_MATRIX_CELLS) {
+      for (const t of midA) middle.push({ type: 'del', text: t });
+      for (const t of midB) middle.push({ type: 'add', text: t });
+    } else {
+      const dp = Array.from({ length: mn + 1 }, () => new Array(mm + 1).fill(0));
+      for (let i = mn - 1; i >= 0; i--)
+        for (let j = mm - 1; j >= 0; j--)
+          dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      let i = 0, j = 0;
+      while (i < mn && j < mm) {
+        if (midA[i] === midB[j]) { middle.push({ type: 'ctx', text: midA[i] }); i++; j++; }
+        else if (dp[i + 1][j] >= dp[i][j + 1]) { middle.push({ type: 'del', text: midA[i] }); i++; }
+        else { middle.push({ type: 'add', text: midB[j] }); j++; }
+      }
+      while (i < mn) middle.push({ type: 'del', text: midA[i++] });
+      while (j < mm) middle.push({ type: 'add', text: midB[j++] });
+    }
+
+    lines = [];
+    for (let k = 0; k < prefix; k++) lines.push({ type: 'ctx', text: a[k] });
+    for (const item of middle) lines.push(item);
+    for (let k = 0; k < suffix; k++) lines.push({ type: 'ctx', text: a[n - suffix + k] });
   }
-  let truncated = 0;
-  if (lines.length > MAX_STORED_DIFF_LINES) { lines = lines.slice(0, MAX_STORED_DIFF_LINES); truncated = 1; }
+
   let added = 0, deleted = 0;
   for (const l of lines) { if (l.type === 'add') added++; else if (l.type === 'del') deleted++; }
+  let truncated = 0;
+  if (lines.length > MAX_STORED_DIFF_LINES) { lines = lines.slice(0, MAX_STORED_DIFF_LINES); truncated = 1; }
   return { lines, added, deleted, truncated };
 }
 
@@ -91,19 +136,20 @@ class EditStore {
     ensure();
     const summaries = [];
     for (const e of edits || []) {
-      const d = computeDiff(e.search, e.replace);
+      const isNew = e.isNew ? 1 : 0;
+      const d = computeDiff(isNew ? null : e.search, e.replace);
       const diffJson = JSON.stringify(d.lines);
       let id;
       if (db) {
         const info = db.prepare(
-          'INSERT INTO edits (session_id, message_id, file, status, added, deleted, diff, truncated, ts) VALUES (?,?,?,?,?,?,?,?,?)'
-        ).run(sessionId || '', messageId || 0, e.file || '', status, d.added, d.deleted, diffJson, d.truncated, Date.now());
+          'INSERT INTO edits (session_id, message_id, file, status, added, deleted, diff, truncated, is_new, ts) VALUES (?,?,?,?,?,?,?,?,?,?)'
+        ).run(sessionId || '', messageId || 0, e.file || '', status, d.added, d.deleted, diffJson, d.truncated, isNew, Date.now());
         id = Number(info.lastInsertRowid);
       } else {
         id = memSeq++;
-        memTable.set(id, { id, session_id: sessionId || '', message_id: messageId || 0, file: e.file || '', status, added: d.added, deleted: d.deleted, diff: diffJson, truncated: d.truncated, ts: Date.now() });
+        memTable.set(id, { id, session_id: sessionId || '', message_id: messageId || 0, file: e.file || '', status, added: d.added, deleted: d.deleted, diff: diffJson, truncated: d.truncated, is_new: isNew, ts: Date.now() });
       }
-      summaries.push({ id, file: e.file || '', added: d.added, deleted: d.deleted, status });
+      summaries.push({ id, file: e.file || '', added: d.added, deleted: d.deleted, status, isNew: !!isNew });
     }
     return summaries;
   }
@@ -119,7 +165,16 @@ class EditStore {
   _rowToDetail(r) {
     let diff = [];
     try { diff = JSON.parse(r.diff || '[]'); } catch {}
-    return { id: Number(r.id), file: r.file, status: r.status, added: r.added, deleted: r.deleted, truncated: !!r.truncated, diff };
+    return {
+      id: Number(r.id),
+      file: r.file,
+      status: r.status,
+      added: r.added,
+      deleted: r.deleted,
+      truncated: !!r.truncated,
+      isNew: !!r.is_new,
+      diff
+    };
   }
 
   getDetails(ids = []) {

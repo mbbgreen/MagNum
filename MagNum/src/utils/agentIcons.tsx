@@ -60,5 +60,6 @@ export const ACTION_TO_ICON: Record<string, AgentIconKind> = {
   read_files: 'read', read_file: 'read', continue_reading: 'read',
   search_code: 'search', list_dir: 'read', patch_file: 'patch', create_file: 'create',
   execute_command: 'command', finish: 'finish',
-  browse_web: 'globe', read_page: 'read'
+  browse_web: 'globe', read_page: 'read',
+  web_search: 'search', web_fetch: 'read'
 };

@@ -40,6 +40,14 @@
   --term-cmd: #f3f4f6;
   --term-head: #34d399;
   --term-dir: #10b981;
+  --chat-max-width: 780px;
+  --code-font-size: 12px;
+  --code-white-space: pre;
+}
+
+[data-reduce-transparency='true'] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 [data-theme='light'] {
@@ -172,3 +180,25 @@ body, html, #root {
 @keyframes magnumCaret { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
 .streaming-caret { display: inline-block; width: 7px; height: 14px; border-radius: 1px; background: var(--accent-green); margin-left: 3px; vertical-align: -2px; animation: magnumCaret 0.9s steps(1) infinite; }
 .term-block-caret { display: inline-block; width: 7px; height: 14px; background: var(--term-prompt); margin-left: 1px; vertical-align: -2px; animation: magnumCaret 1s steps(1) infinite; }
+
+.explorer-row .explorer-actions {
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+.explorer-row:hover .explorer-actions {
+  opacity: 1;
+}
+
+.mg-file-tab .mg-tab-dot {
+  display: inline-flex;
+}
+.mg-file-tab .mg-tab-x {
+  display: none;
+}
+.mg-file-tab:hover .mg-tab-dot {
+  display: none;
+}
+.mg-file-tab:hover .mg-tab-x,
+.mg-file-tab.is-clean .mg-tab-x {
+  display: inline-flex;
+}

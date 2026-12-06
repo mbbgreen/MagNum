@@ -4,6 +4,7 @@ import { Language, translations } from '../../i18n/translations';
 import { ProviderLogo } from '../shared/ProviderLogo';
 import { MotionCheckMark } from '../shared/MotionControls';
 import { useAnimatedMount } from '../../hooks/useAnimatedMount';
+import { Tooltip } from '../shared/Tooltip';
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
 export type ProviderName = 'deepseek' | 'gemini' | 'chatgpt' | 'zai';
@@ -138,37 +139,40 @@ export const ConnectionDock: React.FC<ConnectionDockProps> = ({
         {s !== 'disconnected' && (
           <span style={{ display: 'flex', alignItems: 'center', gap: 3, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
             <span style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-              <button
-                onClick={() => onShowBrowser(p)}
-                title={t.showWindowTip}
-                className="mg-icon-btn"
-                style={{
-                  color: 'var(--text-muted)', padding: '1px 5px', borderRadius: 5,
-                  fontSize: 9.5, fontWeight: 600, gap: 3, whiteSpace: 'nowrap'
-                }}
-              >
-                <Globe size={10} /> {t.showWindow}
-              </button>
-              <button
-                onClick={() => onHideBrowser(p)}
-                title={t.hideWindowTip}
-                className="mg-icon-btn"
-                style={{
-                  color: 'var(--text-dim)', padding: '1px 5px', borderRadius: 5,
-                  fontSize: 9.5, fontWeight: 600, gap: 3, whiteSpace: 'nowrap'
-                }}
-              >
-                <MonitorOff size={10} /> {t.hideWindow}
-              </button>
+              <Tooltip content={t.showWindowTip} position="top">
+                <button
+                  onClick={() => onShowBrowser(p)}
+                  className="mg-icon-btn"
+                  style={{
+                    color: 'var(--text-muted)', padding: '1px 5px', borderRadius: 5,
+                    fontSize: 9.5, fontWeight: 600, gap: 3, whiteSpace: 'nowrap'
+                  }}
+                >
+                  <Globe size={10} /> {t.showWindow}
+                </button>
+              </Tooltip>
+              <Tooltip content={t.hideWindowTip} position="top">
+                <button
+                  onClick={() => onHideBrowser(p)}
+                  className="mg-icon-btn"
+                  style={{
+                    color: 'var(--text-dim)', padding: '1px 5px', borderRadius: 5,
+                    fontSize: 9.5, fontWeight: 600, gap: 3, whiteSpace: 'nowrap'
+                  }}
+                >
+                  <MonitorOff size={10} /> {t.hideWindow}
+                </button>
+              </Tooltip>
             </span>
-            <button
-              onClick={() => onDisconnect(p)}
-              title={t.disconnectTitle}
-              className="mg-icon-btn"
-              style={{ color: 'var(--text-dim)', padding: 4, borderRadius: 6 }}
-            >
-              <LogOut size={12} />
-            </button>
+            <Tooltip content={t.disconnectTitle} position="top">
+              <button
+                onClick={() => onDisconnect(p)}
+                className="mg-icon-btn"
+                style={{ color: 'var(--text-dim)', padding: 4, borderRadius: 6 }}
+              >
+                <LogOut size={12} />
+              </button>
+            </Tooltip>
           </span>
         )}
       </div>
@@ -177,10 +181,10 @@ export const ConnectionDock: React.FC<ConnectionDockProps> = ({
 
   return (
     <div ref={boxRef} style={{ position: 'relative' }}>
+      <Tooltip content={t.modelConnTitle} position="top" disabled={open}>
       <button
         type="button"
         onClick={() => setOpen(v => !v)}
-        title={t.modelConnTitle}
         className="mg-model-pill"
         style={{ '--pc': selMeta.color, '--pc-rgb': selMeta.rgb } as React.CSSProperties}
       >
@@ -198,6 +202,7 @@ export const ConnectionDock: React.FC<ConnectionDockProps> = ({
           <ChevronDown size={11} style={{ opacity: 0.7 }} />
         </span>
       </button>
+      </Tooltip>
 
       {mounted && (
         <div

@@ -24,7 +24,8 @@ type MenuState =
  markdownTable: string;
  messageId: string;
  }
- | { kind: 'message'; x: number; y: number; messageId: string; selectedText: string };
+ | { kind: 'message'; x: number; y: number; messageId: string; selectedText: string }
+ | { kind: 'link'; x: number; y: number; url: string; messageId: string };
 
 interface ContextMenuHostProps {
  lang?: Language;
@@ -36,7 +37,9 @@ interface ContextMenuHostProps {
  onAddToChat: (relPath: string) => void;
  getMessageText: (msgId: string) => string;
  getBackendAuth: () => { port: number; token: string };
-}
+ onOpenInAppBrowser?: (url: string) => void;
+ onOpenExternal?: (url: string) => void;
+ }
 
 function isEditableTextControl(el: Element | null): el is EditableControl {
  if (!el) return false;
@@ -261,8 +264,10 @@ export const ContextMenuHost: React.FC<ContextMenuHostProps> = ({
  onDownloadFile,
  onAddToChat,
  getMessageText,
- getBackendAuth
-}) => {
+ getBackendAuth,
+ onOpenInAppBrowser,
+ onOpenExternal
+ }) => {
  const [menu, setMenu] = useState<MenuState | null>(null);
  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
  const menuRef = useRef<HTMLDivElement>(null);
@@ -307,6 +312,16 @@ export const ContextMenuHost: React.FC<ContextMenuHostProps> = ({
  }
 
  const messageId = msgEl.getAttribute('data-message-id') || '';
+
+ const linkEl = target.closest('[data-link-url]') as HTMLElement | null;
+ if (linkEl) {
+ const url = linkEl.getAttribute('data-link-url') || '';
+ if (url) {
+ setPos({ left: e.clientX, top: e.clientY });
+ setMenu({ kind: 'link', x: e.clientX, y: e.clientY, url, messageId });
+ return;
+ }
+ }
 
  const fileEl = target.closest('[data-file-path]') as HTMLElement | null;
  if (fileEl) {
@@ -484,7 +499,40 @@ export const ContextMenuHost: React.FC<ContextMenuHostProps> = ({
  </>
  )}
 
- {menu.kind === 'message' && (
+ {menu.kind === 'link' && (
+  <>
+  {onOpenInAppBrowser && (
+  <button type="button" className="mg-ctx-item" onClick={() => closeAndRun(() => onOpenInAppBrowser(menu.url))}>
+  <span>{t.ctxOpenInBrowser}</span>
+  </button>
+  )}
+  {onOpenExternal && (
+  <button type="button" className="mg-ctx-item" onClick={() => closeAndRun(() => onOpenExternal(menu.url))}>
+  <span>{t.ctxOpenExternal}</span>
+  </button>
+  )}
+  <button
+  type="button"
+  className="mg-ctx-item"
+  onClick={() => closeAndRun(() => { navigator.clipboard.writeText(menu.url).catch(() => {}); })}
+  >
+  <span>{t.ctxCopyLink}</span>
+  </button>
+  <div className="mg-ctx-divider" />
+  <button
+  type="button"
+  className="mg-ctx-item"
+  onClick={() => closeAndRun(() => {
+  const text = getMessageText(menu.messageId);
+  if (text) navigator.clipboard.writeText(text).catch(() => {});
+  })}
+  >
+  <span>{t.ctxCopyMessage}</span>
+  </button>
+  </>
+  )}
+
+  {menu.kind === 'message' && (
  <>
  {menu.selectedText.trim().length > 0 ? (
  <>

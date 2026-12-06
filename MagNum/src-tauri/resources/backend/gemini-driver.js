@@ -4,6 +4,8 @@
 
 
 
+const { ensureNativeWindowAwake, focusPageContent } = require('./stealth');
+
 const AI_STUDIO_MODEL = process.env.MAGNUM_GEMINI_MODEL || 'gemini-3.8-flash';
 const AI_STUDIO_NEW_CHAT = `https://aistudio.google.com/prompts/new_chat?model=${AI_STUDIO_MODEL}`;
 
@@ -453,6 +455,8 @@ class GeminiDriver {
   async sendMessage(text, options = {}) {
     if (options.lang) this.lang = options.lang === 'fa' ? 'fa' : 'en';
     if (!this.page || this.page.isClosed()) throw new Error(this.t('closed'));
+    await ensureNativeWindowAwake(this.page).catch(() => {});
+    await focusPageContent(this.page).catch(() => {});
     if (!this.page.url().includes('aistudio.google.com/prompts')) {
       await this.page.goto(AI_STUDIO_NEW_CHAT, { waitUntil: 'domcontentloaded', timeout: 20000 });
       await this.page.waitForTimeout(1200);
@@ -914,15 +918,40 @@ class GeminiDriver {
   }
   async checkChatExists(targetUrl) {
     if (!this.page || this.page.isClosed()) return true;
-    if (!targetUrl || !targetUrl.includes('aistudio.google.com/prompts')) return false;
+    if (!targetUrl) return true;
+    if (!targetUrl.includes('aistudio.google.com/prompts')) return false;
+    if (targetUrl.includes('new_chat')) return false;
     try {
-      if (this.page.url() !== targetUrl) {
+      const norm = (u) => String(u || '').split('?')[0].split('#')[0].replace(/\/+$/, '');
+      if (norm(this.page.url()) !== norm(targetUrl)) {
         await this.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
-        await this.page.waitForTimeout(1500);
       }
-      const url = this.page.url();
-      if (!url.includes('/prompts/') || url.includes('new_chat')) return false;
-      return await this.page.evaluate(() => !!document.querySelector('textarea, div[contenteditable="true"]'));
+      const deadline = Date.now() + 6500;
+      while (Date.now() < deadline) {
+        if (this.page.isClosed()) return true;
+        const url = this.page.url();
+        if (/accounts\.google\.com/i.test(url)) return true;
+        if (!url.includes('/prompts/') || url.includes('new_chat')) return false;
+        const st = await this.page.evaluate(() => {
+          const turns = document.querySelectorAll('ms-chat-turn').length;
+          const clone = document.body ? document.body.cloneNode(true) : null;
+          if (clone) {
+            clone.querySelectorAll('ms-chat-turn, ms-code-block, pre, code').forEach(el => el.remove());
+          }
+          const chromeHead = ((clone && clone.innerText) || '').slice(0, 2000);
+          const hasAccessErr = /prompt not found|unable to load|permission denied|don't have access|do not have access|request access|file not found|does not exist|has been deleted/i.test(chromeHead);
+          return { hasAccessErr, turns };
+        }).catch(() => null);
+        if (st) {
+          if (st.hasAccessErr && st.turns === 0) return false;
+          if (st.turns > 0) return true;
+        }
+        await this.page.waitForTimeout(350);
+      }
+      const finalUrl = this.page.url();
+      if (/accounts\.google\.com/i.test(finalUrl)) return true;
+      if (!finalUrl.includes('/prompts/') || finalUrl.includes('new_chat')) return false;
+      return true;
     } catch {
       return true;
     }

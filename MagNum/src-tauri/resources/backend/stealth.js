@@ -20,6 +20,7 @@ const CLEAN_ARGS = [
   '--disable-search-engine-choice-screen',
   '--hide-crash-restore-bubble',
   '--start-maximized',
+  '--disable-features=CalculateNativeWinOcclusion',
 ];
 
 const IGNORED_PLAYWRIGHT_ARGS = [
@@ -104,7 +105,26 @@ async function ensureNativeWindowAwake(page) {
         apply().catch(() => {});
       }
     });
+    page.on('domcontentloaded', () => {
+      apply().catch(() => {});
+    });
   }
+}
+
+async function focusPageContent(page) {
+  if (!page || page.isClosed()) return;
+  await ensureNativeWindowAwake(page).catch(() => {});
+  await page.evaluate(() => {
+    try { window.focus(); } catch {}
+    const sel = '#chat-input, div.ProseMirror[data-composer-markdown], #prompt-textarea, textarea[placeholder*="Start typing"], textarea, [contenteditable="true"]';
+    const el = Array.from(document.querySelectorAll(sel)).reverse().find((e) => {
+      const r = e.getBoundingClientRect();
+      return r && r.width > 10 && r.height > 10;
+    });
+    if (el && typeof el.focus === 'function') {
+      try { el.focus(); } catch {}
+    }
+  }).catch(() => {});
 }
 
 function sanitizeRestoredSession(userDataDir) {
@@ -126,6 +146,7 @@ async function launchStealthContext(userDataDir, options = {}) {
   const channel = options.channel !== undefined ? options.channel : resolveChannel();
   const locale = options.locale || process.env.STEALTH_LOCALE || 'en-US';
   const headless = false;
+  const proxyServer = options.proxyUrl || process.env.MAGNUM_PROXY_URL || '';
 
   const launchOpts = {
     headless,
@@ -141,6 +162,13 @@ async function launchStealthContext(userDataDir, options = {}) {
       ? ['--no-sandbox']
       : IGNORED_PLAYWRIGHT_ARGS,
   };
+
+  if (process.env.MAGNUM_HTTP_MODE === 'HTTP/1.1') {
+    launchOpts.args = [...launchOpts.args, '--disable-http2'];
+  }
+  if (proxyServer && String(proxyServer).trim()) {
+    launchOpts.proxy = { server: String(proxyServer).trim() };
+  }
 
   const context = await chromium.launchPersistentContext(userDataDir, launchOpts);
 
@@ -160,5 +188,6 @@ module.exports = {
   installStealth,
   resolveChannel,
   ensureNativeWindowAwake,
+  focusPageContent,
   usingPatchright,
 };

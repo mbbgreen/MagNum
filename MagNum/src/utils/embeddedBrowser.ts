@@ -123,6 +123,17 @@ class EmbeddedBrowserManager {
     const url = this.buildUrl(input);
     if (!url) return;
     this.activeUrl = url;
+    window.dispatchEvent(new CustomEvent('magnum:browser-url', { detail: { url } }));
+
+    // اگر دراور در حال انیمیشن باز شدن است و هنوز وب‌ویو ساخته نشده،
+    // showIn() پس از پایان انیمیشن وب‌ویو را مستقیماً با همین activeUrl می‌سازد
+    if (!this.webview && !this.creating && this.resizeSuspended) {
+      return;
+    }
+
+    if (this.creating) {
+      await this.creating.catch(() => null);
+    }
 
     // ۱. هدایت بدون پرش و مستقیم از طریق بک‌اند (CDP)
     const port = await this.getPort();
@@ -144,27 +155,46 @@ class EmbeddedBrowserManager {
         await this.webview.close();
       } catch {}
       this.webview = null;
+      this.isVisible = false;
+    }
+
+    if (this.resizeSuspended) {
+      return;
     }
 
     const win = getCurrentWindow();
-    const newWv = new Webview(win, 'magnum-embedded-browser', {
-      url: this.activeUrl,
-      x: Math.max(0, Math.round(this.currentRect.x)),
-      y: Math.max(0, Math.round(this.currentRect.y)),
-      width: Math.max(10, Math.round(this.currentRect.width)),
-      height: Math.max(10, Math.round(this.currentRect.height)),
-      focus: true
-    } as any);
+    const createPromise = (async () => {
+      const newWv = new Webview(win, 'magnum-embedded-browser', {
+        url: this.activeUrl,
+        x: Math.max(0, Math.round(this.currentRect.x)),
+        y: Math.max(0, Math.round(this.currentRect.y)),
+        width: Math.max(10, Math.round(this.currentRect.width)),
+        height: Math.max(10, Math.round(this.currentRect.height)),
+        focus: false
+      } as any);
 
-    await new Promise<void>((resolve, reject) => {
-      (newWv as any).once('tauri://created', () => resolve()).catch(reject);
-      (newWv as any).once('tauri://error', (e: any) => reject(e)).catch(reject);
-    });
+      await new Promise<void>((resolve, reject) => {
+        (newWv as any).once('tauri://created', () => resolve()).catch(reject);
+        (newWv as any).once('tauri://error', (e: any) => reject(e)).catch(reject);
+      });
 
-    if (this.isVisible) {
-      await newWv.show().catch(() => {});
+      this.webview = newWv;
+      if (this.resizeSuspended) {
+        await newWv.hide().catch(() => {});
+        this.isVisible = false;
+      } else {
+        await newWv.show().catch(() => {});
+        this.isVisible = true;
+      }
+      return newWv;
+    })();
+
+    this.creating = createPromise;
+    try {
+      await createPromise;
+    } finally {
+      if (this.creating === createPromise) this.creating = null;
     }
-    this.webview = newWv;
   }
 
   async back(): Promise<void> {

@@ -69,9 +69,75 @@ class ProjectTools {
     this.excludedPaths = new Set();
     this.ignoredPatterns = new Set(ignoredPatterns);
     this.logger = null;
+    this.settings = {
+      readAccess: 'system',
+      fileDeletionProtection: true,
+      externalFileProtection: true,
+      indexForInstantGrep: true,
+      respectGitignore: true
+    };
+    this._searchCache = null;
+    this._gitignoreCache = null;
+  }
+
+  setSettings(s = {}) {
+    this.settings = { ...this.settings, ...s };
+    this._searchCache = null;
+    this._gitignoreCache = null;
+  }
+  _invalidateCache() { this._searchCache = null; this._gitignoreCache = null; }
+  _isInsideWorkspace(targetPath) {
+    const full = path.isAbsolute(targetPath) ? path.resolve(targetPath) : path.resolve(this.workspaceDir, targetPath);
+    const rel = path.relative(this.workspaceDir, full);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  }
+
+  _normalizeRelPath(filePath) {
+    const raw = String(filePath || '').trim();
+    if (!raw) return '';
+    if (this._isInsideWorkspace(raw)) {
+      return path.relative(this.workspaceDir, path.resolve(this.workspaceDir, raw)).replace(/\\/g, '/');
+    }
+    return raw.replace(/\\/g, '/');
+  }
+
+  async snapshotFileBeforeCreate(filePath) {
+    const relPath = this._normalizeRelPath(filePath);
+    if (this.settings.externalFileProtection && !this._isInsideWorkspace(filePath)) {
+      return { allowed: false, existed: false, content: null, isBinary: false, size: 0, relPath };
+    }
+    const fullPath = path.resolve(this.workspaceDir, filePath);
+    try {
+      const st = await fs.stat(fullPath);
+      if (!st.isFile()) {
+        return { allowed: true, existed: false, content: null, isBinary: false, size: 0, relPath };
+      }
+      const buf = await fs.readFile(fullPath);
+      const isBinary = buf.subarray(0, 8192).includes(0);
+      return {
+        allowed: true,
+        existed: true,
+        content: isBinary ? null : buf.toString('utf8'),
+        isBinary,
+        size: st.size,
+        relPath
+      };
+    } catch {
+      return { allowed: true, existed: false, content: null, isBinary: false, size: 0, relPath };
+    }
+  }
+  _getGitignoreSet() {
+    if (!this.settings.respectGitignore) return null;
+    if (this._gitignoreCache !== null) return this._gitignoreCache;
+    try {
+      const raw = fsSync.readFileSync(path.join(this.workspaceDir, '.gitignore'), 'utf8');
+      this._gitignoreCache = raw.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#') && !l.startsWith('!')).map(l => l.replace(/^\/+|\/+$/g, ''));
+    } catch { this._gitignoreCache = []; }
+    return this._gitignoreCache;
   }
 
   setIgnoredPatterns(patterns = []) {
+    this._invalidateCache();
     this.ignoredPatterns = new Set(patterns);
   }
   setLogger(fn) {
@@ -84,6 +150,7 @@ class ProjectTools {
   }
 
   setExcludedPaths(paths = []) {
+    this._invalidateCache();
     this.excludedPaths = new Set(paths.map(p => p.replace(/\\/g, '/')));
   }
 
@@ -99,6 +166,17 @@ class ProjectTools {
     for (const ex of this.excludedPaths) {
       if (norm === ex || norm.startsWith(ex + '/')) return true;
     }
+    const gitign = this._getGitignoreSet();
+    if (gitign && gitign.length) {
+      for (const pat of gitign) {
+        if (!pat) continue;
+        if (pat.startsWith('*.') && segments.some(s => s.endsWith(pat.slice(1)))) return true;
+        for (const segment of segments) {
+          if (segment === pat || segment.startsWith(pat + '/')) return true;
+        }
+        if (norm === pat || norm.startsWith(pat + '/')) return true;
+      }
+    }
     return false;
   }
 
@@ -107,6 +185,10 @@ class ProjectTools {
     const results = {};
     for (const relPath of filePaths) {
       try {
+        if (this.settings.readAccess !== 'system' && !this._isInsideWorkspace(relPath)) {
+          results[relPath] = '[ERROR: Access denied outside workspace]';
+          continue;
+        }
         const fullPath = path.resolve(this.workspaceDir, relPath);
         const content = await fs.readFile(fullPath, 'utf-8');
         results[relPath] = content;
@@ -120,6 +202,9 @@ class ProjectTools {
   
   async readFileDetails(relPath, range = null) {
     try {
+      if (this.settings.readAccess !== 'system' && !this._isInsideWorkspace(relPath)) {
+        return { path: String(relPath).replace(/\\/g, '/'), exists: false, totalLines: 0, startLine: 0, endLine: 0, lines: [], error: 'Access denied outside workspace' };
+      }
       const fullPath = path.resolve(this.workspaceDir, relPath);
       const rawContent = await fs.readFile(fullPath, 'utf-8');
       const normalized = rawContent.replace(/\r\n/g, '\n');
@@ -280,6 +365,9 @@ class ProjectTools {
   
   async patchFileJs(filePath, searchCode, replaceCode) {
     try {
+      if (this.settings.externalFileProtection && !this._isInsideWorkspace(filePath)) {
+        return { success: false, error: 'Blocked by External-File Protection: path is outside workspace.' };
+      }
       const fullPath = path.resolve(this.workspaceDir, filePath);
       let content = await fs.readFile(fullPath, 'utf-8');
       const isCRLF = content.includes('\r\n');
@@ -295,6 +383,7 @@ class ProjectTools {
       if (normalizedContent.includes(cleanSearch)) {
         const updated = normalizedContent.replace(cleanSearch, cleanReplace);
         await fs.writeFile(fullPath, isCRLF ? updated.replace(/\n/g, '\r\n') : updated, 'utf-8');
+        this._invalidateCache();
         return { success: true, message: `Successfully updated ${filePath}` };
       }
 
@@ -305,6 +394,7 @@ class ProjectTools {
       if (normalizedContent.includes(noNumSearch)) {
         const updated = normalizedContent.replace(noNumSearch, noNumReplace);
         await fs.writeFile(fullPath, isCRLF ? updated.replace(/\n/g, '\r\n') : updated, 'utf-8');
+        this._invalidateCache();
         return { success: true, message: `Successfully updated ${filePath}` };
       }
 
@@ -347,6 +437,7 @@ class ProjectTools {
         contentLines.splice(matchIndex, searchLines.length, ...adjustedReplaceLines);
         const updated = contentLines.join('\n');
         await fs.writeFile(fullPath, isCRLF ? updated.replace(/\n/g, '\r\n') : updated, 'utf-8');
+        this._invalidateCache();
         return { success: true, message: `Successfully updated ${filePath}` };
       }
 
@@ -359,6 +450,7 @@ class ProjectTools {
           contentLines[foundIdx] = fileBaseIndent + cleanReplace.trim();
           const updated = contentLines.join('\n');
           await fs.writeFile(fullPath, isCRLF ? updated.replace(/\n/g, '\r\n') : updated, 'utf-8');
+          this._invalidateCache();
           return { success: true, message: `Successfully updated ${filePath} (matched by variable anchor)` };
         }
       }
@@ -419,6 +511,7 @@ class ProjectTools {
     }
 
     const allSuccess = results.every(r => r.success);
+    this._invalidateCache();
     return {
       success: allSuccess,
       total: results.length,
@@ -428,9 +521,21 @@ class ProjectTools {
   }
   async createFileJs(filePath, content) {
     try {
+      if (this.settings.externalFileProtection && !this._isInsideWorkspace(filePath)) {
+        return { success: false, error: 'Blocked by External-File Protection: path is outside workspace.' };
+      }
       const fullPath = path.resolve(this.workspaceDir, filePath);
+      if (this.settings.fileDeletionProtection && String(content ?? '').trim() === '') {
+        try {
+          const st = await fs.stat(fullPath);
+          if (st.isFile() && st.size > 0) {
+            return { success: false, error: 'Blocked by File-Deletion Protection: cannot wipe existing file.' };
+          }
+        } catch {}
+      }
       await fs.mkdir(path.dirname(fullPath), { recursive: true });
       await fs.writeFile(fullPath, content, 'utf-8');
+      this._invalidateCache();
       this.log(`+ created ${filePath}`, 'out');
       return { success: true, message: `Created new file ${filePath}` };
     } catch (err) {
@@ -454,9 +559,11 @@ class ProjectTools {
         workspace: this.workspaceDir,
         file: filePath,
         search: searchCode ?? '',
-        replace: replaceCode ?? ''
+        replace: replaceCode ?? '',
+        allow_outside: !this.settings.externalFileProtection
       });
       this._replayLogs(res.logs);
+      this._invalidateCache();
       return res.success
         ? { success: true, message: res.message }
         : { success: false, error: res.error || res.message };
@@ -475,9 +582,11 @@ class ProjectTools {
           file: p.file,
           search: p.search ?? '',
           replace: p.replace ?? ''
-        }))
+        })),
+        allow_outside: !this.settings.externalFileProtection
       });
       this._replayLogs(res.logs);
+      this._invalidateCache();
       return {
         success: Boolean(res.success),
         total: res.total ?? 0,
@@ -497,13 +606,24 @@ class ProjectTools {
   async createFile(filePath, content) {
     if (this._useJsFallback()) return this.createFileJs(filePath, content);
     try {
+      if (this.settings.fileDeletionProtection && String(content ?? '').trim() === '') {
+        try {
+          const fp = path.resolve(this.workspaceDir, filePath);
+          const st = await fs.stat(fp);
+          if (st.isFile() && st.size > 0) {
+            return { success: false, error: 'Blocked by File-Deletion Protection: cannot wipe existing file.' };
+          }
+        } catch {}
+      }
       const res = await runRustFs({
         op: 'create_file',
         workspace: this.workspaceDir,
         file: filePath,
-        content: content ?? ''
+        content: content ?? '',
+        allow_outside: !this.settings.externalFileProtection
       });
       this._replayLogs(res.logs);
+      this._invalidateCache();
       return res.success
         ? { success: true, message: res.message }
         : { success: false, error: res.error || res.message };
@@ -526,6 +646,7 @@ class ProjectTools {
           if (stdout) this.log(stdout.trim(), 'out');
           if (stderr) this.log(stderr.trim(), 'err');
           if (error) this.log(`[exit error] ${error.message}`, 'err');
+          this._invalidateCache();
           resolve({
           success: !error,
           output: output.trim() || 'Command executed with no console output.'
@@ -547,6 +668,9 @@ class ProjectTools {
     } else {
       // مسیر نسبی باید همیشه داخل ورک‌اسپیس حل شود
       base = path.resolve(this.workspaceDir, cleanTarget);
+    }
+    if (this.settings.readAccess !== 'system' && !this._isInsideWorkspace(base)) {
+      return { path: base, tree: '[ERROR: Access denied outside workspace]' };
     }
     const safeDepth = Math.min(Math.max(Number(depth) || 3, 1), 4);
     const build = async (dir, d) => {
@@ -591,6 +715,65 @@ class ProjectTools {
     const searchRoot = rootDir 
       ? (path.isAbsolute(rootDir) ? path.resolve(rootDir) : path.resolve(this.workspaceDir, rootDir))
       : this.workspaceDir;
+    if (rootDir && this.settings.readAccess !== 'system' && !this._isInsideWorkspace(searchRoot)) {
+      return { success: false, error: 'Access denied outside workspace' };
+    }
+
+    if (this.settings.indexForInstantGrep && !rootDir) {
+      if (!this._searchCache) {
+        const cache = new Map();
+        const MAX_INDEX_FILES = 2000;
+        const walk = async (dir) => {
+          if (cache.size >= MAX_INDEX_FILES) return;
+          let entries = [];
+          try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+          for (const entry of entries) {
+            if (cache.size >= MAX_INDEX_FILES) return;
+            const fullPath = path.join(dir, entry.name);
+            const rel = path.relative(this.workspaceDir, fullPath).replace(/\\/g, '/');
+            if (this.isExcluded(rel) || this.isExcluded(entry.name)) continue;
+            if (entry.isDirectory()) {
+              await walk(fullPath);
+            } else {
+              const ext = path.extname(entry.name).toLowerCase();
+              if (BINARY_EXTS.includes(ext)) continue;
+              try {
+                const stat = await fs.stat(fullPath);
+                if (stat.size > 1024 * 1024) continue;
+                const content = await fs.readFile(fullPath, 'utf-8');
+                cache.set(rel, content.replace(/\r\n/g, '\n').split('\n'));
+              } catch {}
+            }
+          }
+        };
+        await walk(this.workspaceDir);
+        this._searchCache = cache;
+      }
+      for (const [rel, lines] of this._searchCache) {
+        if (matches.length >= maxResults) break;
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].includes(query)) {
+            const hit = i + 1;
+            matches.push({
+              file: rel,
+              line: hit,
+              totalLines: lines.length,
+              window: { start_line: Math.max(1, hit - 30), end_line: Math.min(lines.length, hit + 120) },
+              snippet: lines[i].trim().slice(0, 160)
+            });
+            if (matches.length >= maxResults) break;
+          }
+        }
+      }
+      return {
+        query,
+        root: searchRoot,
+        totalMatches: matches.length,
+        hasMore: matches.length >= maxResults,
+        matches
+      };
+    }
+
     const searchDir = async (dir) => {
       if (matches.length >= maxResults) return;
       try {

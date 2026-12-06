@@ -88,6 +88,7 @@ class ChatGptDriver {
     this._baseline = null;
     this.lang = 'en';
     this._cursor = null;
+    this.conversationUrl = null;
   }
 
   t(key, ...args) {
@@ -909,6 +910,7 @@ try {
       const res = await this._waitForPasteAccepted(preSnap, fullText.length, 800);
       if (res.accepted) return { preSnap, mode: res.mode };
     } else {
+      await input.focus().catch(() => {});
       const osPasted = await this._pasteViaOsClipboard(fullText);
       if (osPasted) {
         const res = await this._waitForPasteAccepted(preSnap, fullText.length, 2500);
@@ -927,12 +929,43 @@ try {
     return { preSnap, mode: 'insert' };
   }
 
+  _isConvUrl(u) {
+    return /chatgpt\.com\/c\//i.test(String(u || ''));
+  }
+
+  async ensureConversation(targetUrl) {
+    if (!this.page || this.page.isClosed()) return false;
+    const want = String(targetUrl || this.conversationUrl || '').trim();
+    if (!this._isConvUrl(want)) return false;
+    const norm = (u) => String(u || '').split('?')[0].split('#')[0].replace(/\/+$/, '');
+    if (norm(this.page.url()) === norm(want)) return true;
+    try {
+      await this.page.goto(want, { waitUntil: 'domcontentloaded', timeout: 20000 });
+      await this.page.waitForSelector(COMPOSER_SEL, { timeout: 12000 }).catch(() => {});
+      await this.page.waitForTimeout(700);
+      if (this._isConvUrl(this.page.url())) {
+        this.conversationUrl = this.page.url();
+        return true;
+      }
+      return false;
+    } catch {
+      return this._isConvUrl(this.page.url());
+    }
+  }
+
   async sendMessage(text, options = {}) {
     if (options.lang) this.lang = options.lang === 'fa' ? 'fa' : 'en';
     if (!this.page || this.page.isClosed()) throw new Error(this.t('closed'));
-    if (!/chatgpt\.com/.test(this.page.url())) {
-      await this.page.goto(CHATGPT_NEW_CHAT, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await ensureNativeWindowAwake(this.page).catch(() => {});
+    const targetConv = String(options.conversationUrl || this.conversationUrl || '').trim();
+    const onSite = /chatgpt\.com/.test(this.page.url());
+    const onConv = this._isConvUrl(this.page.url());
+    if (!onSite) {
+      await this.page.goto(this._isConvUrl(targetConv) ? targetConv : CHATGPT_NEW_CHAT, { waitUntil: 'domcontentloaded', timeout: 25000 });
       await this.page.waitForTimeout(1200);
+    } else if (!onConv && this._isConvUrl(targetConv)) {
+      // پیام ادامه‌دار هرگز نباید به صفحه اصلی برود؛ به همان گفتگوی نشست برگرد
+      await this.ensureConversation(targetConv);
     }
 
     const auth = await this.getAuthState();
@@ -1055,6 +1088,9 @@ try {
     if (!sent) {
       throw new Error(this.t('sendFailed'));
     }
+
+    if (this._isConvUrl(this.page.url())) this.conversationUrl = this.page.url();
+    return true;
   }
 
   async extractLiveState() {
@@ -1300,6 +1336,7 @@ try {
   async startNewChat() {
     if (!this.page || this.page.isClosed()) return false;
     try {
+      this.conversationUrl = null;
       this._baseline = null;
       const checkClean = () => this.page.evaluate((compSel) => {
         if (/\/c\//i.test(location.pathname)) return false;
@@ -1361,7 +1398,9 @@ try {
 
   async getChatUrl() {
     if (!this.page || this.page.isClosed()) return null;
-    return this.page.url();
+    const u = this.page.url();
+    if (this._isConvUrl(u)) this.conversationUrl = u;
+    return u;
   }
 
   async parkTab() {
@@ -1375,20 +1414,56 @@ try {
 
   async checkChatExists(targetUrl) {
     if (!this.page || this.page.isClosed()) return true;
-    if (!targetUrl || !targetUrl.includes('chatgpt.com/c/')) return false;
+    if (!targetUrl) return true;
+    if (!targetUrl.includes('chatgpt.com/c/')) return false;
     try {
-      if (this.page.url() !== targetUrl) {
+      const norm = (u) => String(u || '').split('?')[0].split('#')[0].replace(/\/+$/, '');
+      if (norm(this.page.url()) !== norm(targetUrl)) {
         await this.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
-        await this.page.waitForTimeout(1500);
       }
-      const url = this.page.url();
-      if (!url.includes('/c/')) return false;
-      return await this.page.evaluate((compSel) => {
-        const head = (document.body ? document.body.innerText : '').slice(0, 1200);
-        if (/conversation not found|may have been deleted|doesn't exist|page not found/i.test(head)) return false;
-        return !!document.querySelector(compSel);
-      }, COMPOSER_SEL);
-    } catch { return true; }
+      await this.page.waitForSelector(COMPOSER_SEL, { timeout: 12000 }).catch(() => {});
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline) {
+        if (this.page.isClosed()) return true;
+        const url = this.page.url();
+        if (/\/auth\/(login|login_with)|auth\.openai\.com|accounts\.google\.com/i.test(url)) return true;
+        if (!url.includes('/c/')) return false;
+        const verdict = await this.page.evaluate((compSel) => {
+          const clone = document.body ? document.body.cloneNode(true) : null;
+          if (clone) {
+            clone.querySelectorAll('[data-response-body], [data-message-author-role], [data-turn], pre, code').forEach(el => el.remove());
+          }
+          const chromeHead = ((clone && clone.innerText) || '').slice(0, 2000);
+          const turns = document.querySelectorAll('[data-response-body], [data-message-author-role="assistant"], [data-message-author-role="user"]').length;
+          return {
+            notFound: /unable to load conversation|can't load conversation|conversation not found|may have been deleted|page not found/i.test(chromeHead),
+            turns,
+            hasComposer: !!document.querySelector(compSel)
+          };
+        }, COMPOSER_SEL).catch(() => null);
+        if (verdict) {
+          if (verdict.notFound && verdict.turns === 0) return false;
+          if (verdict.turns > 0) return true;
+        }
+        await this.page.waitForTimeout(300);
+      }
+      const finalUrl = this.page.url();
+      if (/\/auth\/(login|login_with)|auth\.openai\.com|accounts\.google\.com/i.test(finalUrl)) return true;
+      if (!finalUrl.includes('/c/')) return false;
+      const finalNotFound = await this.page.evaluate(() => {
+        const clone = document.body ? document.body.cloneNode(true) : null;
+        if (clone) {
+          clone.querySelectorAll('[data-response-body], [data-message-author-role], [data-turn], pre, code').forEach(el => el.remove());
+        }
+        const chromeHead = ((clone && clone.innerText) || '').slice(0, 2000);
+        return /unable to load conversation|can't load conversation|conversation not found|may have been deleted|page not found/i.test(chromeHead);
+      }).catch(() => false);
+      return !finalNotFound;
+      // نبود کامپوزر در لحظه، دلیل حذف گفتگو نیست (هیدریشن SPA جدید کند است)
+      return true;
+    } catch {
+      return true;
+    }
   }
 }
 

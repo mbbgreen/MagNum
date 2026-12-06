@@ -1,18 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import Editor from '@monaco-editor/react';
 import {
   ArrowLeft, ArrowRight, RotateCw, Globe, Maximize2, Minimize2, Search,
   Diff, Terminal, FileText, Plus, PanelRight, Trash2,
   ChevronDown, ChevronRight, Check, RotateCcw, GitBranch, MoreHorizontal, X
 } from 'lucide-react';
-import { RightPanelTab, FileNode, EditSummary, EditDetail, ChatMessage, DiffLineData } from '../../types';
-import { getFileLanguage } from '../../utils/language';
+import { RightPanelTab, FileNode, EditSummary, EditDetail, ChatMessage, DiffLineData, FileContentMeta } from '../../types';
+import { FilesPanel } from './FilesPanel';
 import { Language, translations } from '../../i18n/translations';
 import { embeddedBrowser } from '../../utils/embeddedBrowser';
 import { useAnimatedMount } from '../../hooks/useAnimatedMount';
 import { CollapsibleBlock } from '../shared/CollapsibleBlock';
 import { MotionCheckMark } from '../shared/MotionControls';
+import { Tooltip } from '../shared/Tooltip';
 
 type PanelKey = Exclude<RightPanelTab, null>;
 
@@ -50,6 +50,17 @@ interface InspectorDrawerProps {
   onTerminalInput: (text: string) => void;
   onTerminalInterrupt: () => void;
   onTerminalRestart: () => void;
+  theme?: 'dark' | 'light';
+  codeFontSize?: number;
+  codeWordWrap?: boolean;
+  repoName?: string;
+  activeWorkspace?: string;
+  onRefreshFiles?: () => void;
+  fileMetaMap?: Record<string, FileContentMeta>;
+  onSaveFile?: (filename: string, content: string) => Promise<{ ok: boolean; error?: string }>;
+  onCreateItem?: (filename: string, isDir: boolean) => Promise<{ ok: boolean; error?: string }>;
+  onRenameItem?: (oldPath: string, newPath: string) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteItem?: (filename: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const getPanelTabs = (t: typeof translations['en']): { key: PanelKey; label: string; icon: React.ReactNode }[] => [
@@ -166,10 +177,12 @@ const PanelAddMenu: React.FC<{
         <>
           <div style={{ height: 1, background: 'var(--border-subtle)', margin: '4px 0' }} />
           {fileHits.map(f => (
-            <div key={f} className="dropdown-item" style={{ ...rowStyle, justifyContent: 'flex-start' }} onClick={() => { onOpenFile(f); onClose(); }} title={f}>
+            <Tooltip key={f} content={f} position="left">
+            <div className="dropdown-item" style={{ ...rowStyle, justifyContent: 'flex-start' }} onClick={() => { onOpenFile(f); onClose(); }}>
               <FileText size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
               <span dir="ltr" className="code-font" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f}</span>
             </div>
+            </Tooltip>
           ))}
         </>
       )}
@@ -187,34 +200,7 @@ const PanelAddMenu: React.FC<{
   );
 };
 
-const FileTreeNode: React.FC<{ node: FileNode; depth: number; selected: string; onOpen: (rel: string) => void }> = ({ node, depth, selected, onOpen }) => {
-  const [open, setOpen] = useState(false);
-  return (
-    <div>
-      <div
-        onClick={() => (node.isDir ? setOpen(o => !o) : onOpen(node.relPath))}
-        className="hover-bright"
-        style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '3px 6px', paddingLeft: 6 + depth * 10, borderRadius: 4, cursor: 'pointer', fontSize: 11.5, color: selected === node.relPath ? 'var(--accent-green)' : 'var(--text-muted)', background: selected === node.relPath ? 'var(--accent-green-dim)' : 'transparent' }}
-      >
-        {node.isDir ? (
-          <span className="mg-chevron" data-open={open ? 'true' : 'false'} style={{ color: 'var(--text-dim)', fontSize: 10, display: 'inline-flex' }}>
-            <ChevronRight size={11} />
-          </span>
-        ) : (
-          <span style={{ color: 'var(--text-dim)', fontSize: 10 }}>•</span>
-        )}
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
-      </div>
-      {node.isDir && (
-        <CollapsibleBlock open={open} durationMs={200}>
-          {(node.children || []).map(c => (
-            <FileTreeNode key={c.relPath} node={c} depth={depth + 1} selected={selected} onOpen={onOpen} />
-          ))}
-        </CollapsibleBlock>
-      )}
-    </div>
-  );
-};
+
 
 const navBtnStyle: React.CSSProperties = { color: 'var(--text-muted)', padding: 5, borderRadius: 6 };
 
@@ -224,7 +210,7 @@ const BrowserPanel: React.FC<{ active: boolean; lang?: Language }> = ({ active, 
   const hostRef = useRef<HTMLDivElement>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
-  const [addr, setAddr] = useState('');
+  const [addr, setAddr] = useState(() => embeddedBrowser.getActiveUrl() || '');
   const [pageTitle] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
@@ -273,7 +259,18 @@ const BrowserPanel: React.FC<{ active: boolean; lang?: Language }> = ({ active, 
   }, [active, syncRect]);
 
   useEffect(() => {
+    const onUrl = (e: Event) => {
+      const u = (e as CustomEvent<{ url?: string }>).detail?.url;
+      if (u && !addrFocused.current) setAddr(u);
+    };
+    window.addEventListener('magnum:browser-url', onUrl);
+    return () => window.removeEventListener('magnum:browser-url', onUrl);
+  }, []);
+
+  useEffect(() => {
     if (!active) return;
+    const cur = embeddedBrowser.getActiveUrl();
+    if (cur && !addrFocused.current) setAddr(cur);
     const iv = setInterval(async () => {
       try {
         const u = embeddedBrowser.getActiveUrl();
@@ -298,9 +295,9 @@ const BrowserPanel: React.FC<{ active: boolean; lang?: Language }> = ({ active, 
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '6px 8px', borderBottom: '1px solid var(--border-subtle)', flexShrink: 0 }}>
-        <button className="mg-icon-btn" onClick={() => embeddedBrowser.back()} title={t.browserBack} style={navBtnStyle}><ArrowLeft size={14} /></button>
-        <button className="mg-icon-btn" onClick={() => embeddedBrowser.forward()} title={t.browserForward} style={navBtnStyle}><ArrowRight size={14} /></button>
-        <button className="mg-icon-btn" onClick={() => embeddedBrowser.reload()} title={t.browserReload} style={navBtnStyle}><RotateCw size={13} /></button>
+        <Tooltip content={t.browserBack} position="top"><button className="mg-icon-btn" onClick={() => embeddedBrowser.back()} style={navBtnStyle}><ArrowLeft size={14} /></button></Tooltip>
+        <Tooltip content={t.browserForward} position="top"><button className="mg-icon-btn" onClick={() => embeddedBrowser.forward()} style={navBtnStyle}><ArrowRight size={14} /></button></Tooltip>
+        <Tooltip content={t.browserReload} position="top"><button className="mg-icon-btn" onClick={() => embeddedBrowser.reload()} style={navBtnStyle}><RotateCw size={13} /></button></Tooltip>
         <input
           value={addr}
           onChange={(e) => setAddr(e.target.value)}
@@ -312,7 +309,7 @@ const BrowserPanel: React.FC<{ active: boolean; lang?: Language }> = ({ active, 
           className="mg-search-box"
           style={{ flex: 1, minWidth: 0, background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', borderRadius: 8, color: 'var(--text-main)', fontSize: 12, padding: '5px 10px', outline: 'none' }}
         />
-        <button className="mg-icon-btn" onClick={submit} title={t.browserGo} style={navBtnStyle}><Search size={13} /></button>
+        <Tooltip content={t.browserGo} position="top"><button className="mg-icon-btn" onClick={submit} style={navBtnStyle}><Search size={13} /></button></Tooltip>
       </div>
       <div ref={hostRef} style={{ flex: 1, position: 'relative', background: 'var(--bg-editor)', overflow: 'hidden', marginLeft: 6 }}>
         {!ready && !error && (
@@ -401,10 +398,11 @@ const ChangesPanel: React.FC<{
   pendingCommand: string | null;
   onApproveCommand: () => void;
   onRejectCommand: () => void;
+  codeFontSize?: number;
   lang?: Language;
 }> = ({
   messages, pendingPatches, editDetails, onRequestEditsIds, revertedIds, onRevertEdits, onApproveAll, onRejectAll,
-  pendingCommand, onApproveCommand, onRejectCommand, lang = 'en'
+  pendingCommand, onApproveCommand, onRejectCommand, codeFontSize = 12, lang = 'en'
 }) => {
   const t = translations[lang] || translations.en;
   const isFa = lang === 'fa';
@@ -475,8 +473,6 @@ const ChangesPanel: React.FC<{
   const tLast = totals(liveLast);
   const tPend = totals(pendingRefs);
   const tScope = totals(scopeEdits);
-  const filesIn = (list: ChangeEditRef[]) => Array.from(new Set(list.map(e => e.file)));
-
   const fileGroups = useMemo(() => {
     const map = new Map<string, ChangeEditRef[]>();
     for (const e of scopeEdits) {
@@ -514,17 +510,6 @@ const ChangesPanel: React.FC<{
     </div>
   );
 
-  const summaryRow = (label: string, count: number, tot: { a: number; d: number }, target: ChangeScope) => (
-    <div key={label} onClick={() => setScope(target)} className="hover-bright" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 10px', borderRadius: 8, cursor: 'pointer', fontSize: 12, color: 'var(--text-muted)' }}>
-      <FileText size={13} color="var(--text-dim)" />
-      <span style={{ fontWeight: 600, color: 'var(--text-main)' }}>{count} {label}</span>
-      <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-        <span className="code-font" style={{ color: 'var(--diff-add-text)', fontSize: 11 }}>+{tot.a}</span>
-        {tot.d > 0 && <span className="code-font" style={{ color: 'var(--diff-del-text)', fontSize: 11 }}>-{tot.d}</span>}
-      </span>
-    </div>
-  );
-
   const menuBox: React.CSSProperties = {
     position: 'absolute', top: '100%', left: 0, marginTop: 6,
     background: 'var(--bg-popover)', border: '1px solid var(--border-subtle)', borderRadius: 10,
@@ -554,13 +539,17 @@ const ChangesPanel: React.FC<{
             </div>
           )}
         </div>
-        <span title={t.gitNotConnected} style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-dim)', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', borderRadius: 7, padding: '4px 8px', opacity: 0.65, flexShrink: 0 }}>
+        <Tooltip content={t.gitNotConnected} position="bottom">
+        <span style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-dim)', background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)', borderRadius: 7, padding: '4px 8px', opacity: 0.65, flexShrink: 0 }}>
           <GitBranch size={11} /> main
         </span>
+        </Tooltip>
         <div style={{ position: 'relative' }} ref={moreRef}>
-          <button onClick={() => setMoreMenu(v => !v)} className="mg-icon-btn" title={t.viewOptionsTip} style={{ color: 'var(--text-dim)', padding: 4, borderRadius: 6 }}>
+          <Tooltip content={t.viewOptionsTip} position="bottom" disabled={moreMenu}>
+          <button onClick={() => setMoreMenu(v => !v)} className="mg-icon-btn" style={{ color: 'var(--text-dim)', padding: 4, borderRadius: 6 }}>
             <MoreHorizontal size={14} />
           </button>
+          </Tooltip>
           {moreMount.mounted && (
             <div dir={isFa ? 'rtl' : 'ltr'} className="mg-popover" data-origin="top-start" data-state={moreMount.visible ? 'open' : 'closed'} style={{ ...menuBox, width: 185 }}>
               <div className="dropdown-item" style={menuItem} onClick={() => { setFoldMode('open'); setMoreMenu(false); }}>{t.expandAllHunks}</div>
@@ -676,13 +665,28 @@ const ChangesPanel: React.FC<{
         )}
 
         {fileGroups.length === 0 ? (
-          <div style={{ padding: '18px 12px' }}>
-            <div style={{ color: 'var(--text-dim)', fontSize: 12, textAlign: 'center', marginBottom: 14 }}>
-              {scope === 'pending' ? t.emptyPendingChanges : scope === 'last' ? t.emptyLastTurnChanges : t.emptyAllChanges}
-            </div>
-            {summaryRow(t.filesChangedLabel, filesIn(liveAll).length, tAll, 'all')}
-            {summaryRow(t.scopeLast, filesIn(liveLast).length, tLast, 'last')}
-            {summaryRow(t.scopePending, filesIn(pendingRefs).length, tPend, 'pending')}
+          <div
+            dir={isFa ? 'rtl' : 'ltr'}
+            style={{
+              padding: pendingCommand ? '16px 12px' : '40px 16px',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
+              color: 'var(--text-dim)',
+              fontSize: 12,
+              textAlign: 'center'
+            }}
+          >
+            {!pendingCommand && <Diff size={22} style={{ opacity: 0.3 }} />}
+            <span>
+              {scope === 'pending'
+                ? t.emptyPendingChanges
+                : scope === 'last'
+                  ? t.emptyLastTurnChanges
+                  : t.emptyAllChanges}
+            </span>
           </div>
         ) : (
           fileGroups.map(([file, edits]) => {
@@ -708,17 +712,20 @@ const ChangesPanel: React.FC<{
                   <span style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
                     {scope !== 'pending' && (
                       <>
-                        <button title={t.revertFileTip} className="mg-icon-btn" onClick={(e) => { e.stopPropagation(); onRevertEdits(ids); }} style={{ color: 'var(--text-dim)', padding: 3, borderRadius: 5 }}>
+                        <Tooltip content={t.revertFileTip} position="top">
+                        <button className="mg-icon-btn" onClick={(e) => { e.stopPropagation(); onRevertEdits(ids); }} style={{ color: 'var(--text-dim)', padding: 3, borderRadius: 5 }}>
                           <RotateCcw size={12} />
                         </button>
+                        </Tooltip>
+                        <Tooltip content={t.selectBulkRevertTip} position="top">
                         <input
                           type="checkbox"
-                          title={t.selectBulkRevertTip}
                           checked={isSel}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => setSelectedFiles(prev => (isSel ? prev.filter(f => f !== file) : [...prev, file]))}
                           style={{ width: 13, height: 13, accentColor: 'var(--accent-green)', cursor: 'pointer' }}
                         />
+                        </Tooltip>
                       </>
                     )}
                   </span>
@@ -729,16 +736,19 @@ const ChangesPanel: React.FC<{
                     if (!d) return <div key={e.id} style={{ padding: '6px 12px', fontSize: 11, color: 'var(--text-dim)' }}>{t.loadingDiff}</div>;
                     const segs = buildSegments(numberDiff(d.diff), file, e.id);
                     return (
-                      <div key={e.id} className="code-font selectable-text" style={{ fontSize: 11, lineHeight: 1.6 }}>
-                        {segs.map((seg, si) =>
+                      <div key={e.id} className="code-font selectable-text" style={{ fontSize: Math.max(10, codeFontSize - 1), lineHeight: 1.6 }}>
+                        {segs.length === 0 ? (
+                          <div dir={isFa ? 'rtl' : 'ltr'} style={{ padding: '6px 12px', fontSize: 11, color: 'var(--text-dim)' }}>
+                            {d.isNew ? t.emptyFileCreated : t.noLineChanges}
+                          </div>
+                        ) : segs.map((seg, si) =>
                           seg.type === 'fold' ? (
                             isFoldOpen(seg.key) ? (
                               <div key={seg.key} className="mg-tab-pane-fade">{seg.items.map((it, ii) => lineRow(it, ii))}</div>
                             ) : (
+                              <Tooltip key={seg.key} content={t.expandHiddenLinesTip} position="top">
                               <button
-                                key={seg.key}
                                 onClick={() => setOpenFolds(prev => ({ ...prev, [seg.key]: true }))}
-                                title={t.expandHiddenLinesTip}
                                 className="hover-bright"
                                 style={{ display: 'flex', alignItems: 'center', gap: 6, width: '100%', background: 'var(--bg-surface)', border: 'none', borderTop: '1px solid var(--border-subtle)', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-dim)', fontSize: 10.5, padding: '3px 10px', cursor: 'pointer' }}
                               >
@@ -748,10 +758,16 @@ const ChangesPanel: React.FC<{
                                 </span>
                                 <span>{t.unmodifiedLines(seg.count)}</span>
                               </button>
+                              </Tooltip>
                             )
                           ) : (
                             <div key={si}>{seg.items.map((it, ii) => lineRow(it, ii))}</div>
                           )
+                        )}
+                        {d.truncated && (
+                          <div dir={isFa ? 'rtl' : 'ltr'} style={{ padding: '4px 12px', fontSize: 10.5, color: 'var(--text-dim)', borderTop: '1px solid var(--border-subtle)' }}>
+                            {t.diffTruncated}
+                          </div>
                         )}
                       </div>
                     );
@@ -793,8 +809,9 @@ const LiveTerminalPanel: React.FC<{
   onInput: (t: string) => void;
   onInterrupt: () => void;
   onRestart: () => void;
+  codeFontSize?: number;
   lang?: Language;
-}> = ({ lines, cwd, onInput, onInterrupt, onRestart, lang = 'en' }) => {
+}> = ({ lines, cwd, onInput, onInterrupt, onRestart, codeFontSize = 12, lang = 'en' }) => {
   const t = translations[lang] || translations.en;
   const [input, setInput] = useState('');
   const [history, setHistory] = useState<string[]>([]);
@@ -855,8 +872,8 @@ const LiveTerminalPanel: React.FC<{
           <span className="code-font" dir="ltr" style={{ color: 'var(--text-dim)', fontWeight: 400, maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cwd}</span>
         </span>
         <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-          <button className="mg-icon-btn" title={t.clearTerminalTip} onClick={(e) => { e.stopPropagation(); onInput('cls'); focusTerminal(); }} style={termIconBtn}><Trash2 size={12} /></button>
-          <button className="mg-icon-btn" title={t.restartShellTip} onClick={(e) => { e.stopPropagation(); onRestart(); focusTerminal(); }} style={termIconBtn}><RotateCw size={12} /></button>
+          <Tooltip content={t.clearTerminalTip} position="bottom"><button className="mg-icon-btn" onClick={(e) => { e.stopPropagation(); onInput('cls'); focusTerminal(); }} style={termIconBtn}><Trash2 size={12} /></button></Tooltip>
+          <Tooltip content={t.restartShellTip} position="bottom"><button className="mg-icon-btn" onClick={(e) => { e.stopPropagation(); onRestart(); focusTerminal(); }} style={termIconBtn}><RotateCw size={12} /></button></Tooltip>
         </span>
       </div>
       <div
@@ -866,7 +883,7 @@ const LiveTerminalPanel: React.FC<{
         onKeyDown={handleKey}
         onPaste={handlePaste}
         className="code-font selectable-text"
-        style={{ flex: 1, overflowY: 'auto', padding: '8px 12px', fontSize: 12, lineHeight: 1.7, outline: 'none', cursor: 'text' }}
+        style={{ flex: 1, overflowY: 'auto', padding: '8px 12px', fontSize: codeFontSize, lineHeight: 1.7, outline: 'none', cursor: 'text' }}
       >
         {lines.map((l, i) => {
           if (l.type === 'echo') return <div key={i} style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}><TermPrompt cwd={l.cwd || ''} command={l.command} /></div>;
@@ -884,7 +901,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   pendingPatches, editDetails = {}, onRequestEditsIds, messages, revertedIds, onRevertEdits, fileTree, selectedFileName, selectedFileContent,
   onClose, onApprovePatch, onRejectPatch, onOpenFile,
   pendingCommand, onApproveCommand, onRejectCommand, lang = 'en',
-  termLines, termCwd, onTerminalInput, onTerminalInterrupt, onTerminalRestart
+  termLines, termCwd, onTerminalInput, onTerminalInterrupt, onTerminalRestart,
+  theme = 'dark', codeFontSize = 12, codeWordWrap = false,
+  repoName = 'Workspace', activeWorkspace = '', onRefreshFiles,
+  fileMetaMap, onSaveFile, onCreateItem, onRenameItem, onDeleteItem
 }) => {
   const [width, setWidth] = useState(440);
   const [isResizing, setIsResizing] = useState(false);
@@ -991,7 +1011,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
       }}
     >
       <div className="mg-drawer-right-inner" style={{ width, minWidth: width }}>
-        <div onMouseDown={startDrag} title={t.dragToResize} className="mg-resize-handle" style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, cursor: 'col-resize', zIndex: 10 }} />
+        <Tooltip content={t.dragToResize} position="left"><div onMouseDown={startDrag} className="mg-resize-handle" style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 4, cursor: 'col-resize', zIndex: 10 }} /></Tooltip>
 
         <div style={{ height: 40, borderBottom: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px 0 10px', flexShrink: 0, gap: 6 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 2, flex: 1, minWidth: 0, overflow: 'hidden' }}>
@@ -1008,22 +1028,23 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 >
                   {def.icon}
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{def.label}</span>
+                  <Tooltip content={t.closeTabTip} position="top">
                   <span
                     onClick={(e) => { e.stopPropagation(); onCloseTab(k); }}
-                    title={t.closeTabTip}
                     className="mg-icon-btn"
                     style={{ color: 'var(--text-dim)', fontSize: 10, padding: '1px 3px', flexShrink: 0 }}
                   >✕</span>
+                  </Tooltip>
                 </div>
               );
             })}
+            <Tooltip content={t.openPanelMenuTip} position="top" disabled={Boolean(addMenuPos)}>
             <button
               ref={plusBtnRef}
               onClick={(e) => {
                 const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
                 setAddMenuPos(cur => (cur ? null : { top: r.bottom + 6, left: Math.max(8, Math.min(r.left - 4, window.innerWidth - 292)) }));
               }}
-              title={t.openPanelMenuTip}
               className="mg-plus-btn"
               data-open={Boolean(addMenuPos) ? 'true' : 'false'}
               style={{
@@ -1035,22 +1056,26 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             >
               <Plus size={13} />
             </button>
+            </Tooltip>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+            <Tooltip content={width > 500 ? t.restorePanelWidthTip : t.expandPanelTip} position="top">
             <button
               onClick={() => {
                 suspendBrowserDuringDrawerMotion();
                 setWidth(w => w > 500 ? 440 : Math.round(window.innerWidth * 0.62));
               }}
-              title={width > 500 ? t.restorePanelWidthTip : t.expandPanelTip}
               className="mg-icon-btn"
               style={{ color: 'var(--text-dim)', padding: 4 }}
             >
               {width > 500 ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             </button>
-            <button onClick={onClose} title={t.collapsePanelTip} className="mg-icon-btn" style={{ color: 'var(--accent-green)', padding: 4 }}>
+            </Tooltip>
+            <Tooltip content={t.collapsePanelTip} position="top">
+            <button onClick={onClose} className="mg-icon-btn" style={{ color: 'var(--accent-green)', padding: 4 }}>
               <PanelRight size={13} />
             </button>
+            </Tooltip>
           </div>
         </div>
 
@@ -1068,31 +1093,33 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               pendingCommand={pendingCommand}
               onApproveCommand={onApproveCommand}
               onRejectCommand={onRejectCommand}
+              codeFontSize={codeFontSize}
               lang={lang}
             />
           )}
           {currentTab === 'browser' && <BrowserPanel active={isOpen && tab === 'browser'} lang={lang} />}
           {currentTab === 'terminal' && (
-            <LiveTerminalPanel lines={termLines} cwd={termCwd} onInput={onTerminalInput} onInterrupt={onTerminalInterrupt} onRestart={onTerminalRestart} lang={lang} />
+            <LiveTerminalPanel lines={termLines} cwd={termCwd} onInput={onTerminalInput} onInterrupt={onTerminalInterrupt} onRestart={onTerminalRestart} codeFontSize={codeFontSize} lang={lang} />
           )}
           {currentTab === 'files' && (
-            <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
-              <div style={{ width: 190, minWidth: 190, borderRight: '1px solid var(--border-subtle)', overflowY: 'auto', padding: '6px 4px' }}>
-                {fileTree.map(n => (
-                  <FileTreeNode key={n.relPath} node={n} depth={0} selected={selectedFileName} onOpen={onOpenFile} />
-                ))}
-              </div>
-              <div style={{ flex: 1 }}>
-                <Editor
-                  height="100%"
-                  theme="vs-dark"
-                  path={selectedFileName}
-                  language={getFileLanguage(selectedFileName)}
-                  value={selectedFileContent || t.clickFileToInspect}
-                  options={{ readOnly: true, minimap: { enabled: false }, fontSize: 12, fontFamily: "'JetBrains Mono', Consolas, monospace", scrollBeyondLastLine: false, automaticLayout: true }}
-                />
-              </div>
-            </div>
+            <FilesPanel
+              fileTree={fileTree}
+              selectedFileName={selectedFileName}
+              selectedFileContent={selectedFileContent}
+              repoName={repoName}
+              activeWorkspace={activeWorkspace}
+              onOpenFile={onOpenFile}
+              onRefreshFiles={onRefreshFiles}
+              fileMetaMap={fileMetaMap}
+              onSaveFile={onSaveFile}
+              onCreateItem={onCreateItem}
+              onRenameItem={onRenameItem}
+              onDeleteItem={onDeleteItem}
+              theme={theme}
+              codeFontSize={codeFontSize}
+              codeWordWrap={codeWordWrap}
+              lang={lang}
+            />
           )}
         </div>
 

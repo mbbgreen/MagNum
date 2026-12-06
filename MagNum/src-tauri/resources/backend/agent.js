@@ -53,9 +53,11 @@ NOTE ON NESTED TRIPLE BACKTICKS: If any string value in "search", "replace", "co
 6. "patch_file": {"patches": [{"file": "a.js", "search": "exact old code", "replace": "new code"}]}
 7. "create_file": {"file": "a.js", "content": "..."}
 8. "execute_command": {"command": "..."}
-9. "browse_web": {"query": "..."} or {"url": "https://..."} (MagNum's embedded browser tab)
-10. "read_page": {"start_line": 1, "end_line": 150} (reads embedded browser page)
-11. "finish": {"summary": "Markdown response in user's language (identifiers in backticks, no HTML tags)"}
+9. "web_search": {"query": "...", "library": "optional", "fetch_top": 2} (headless deep search: official docs via Context7 + multi-engine web search + Markdown excerpts; NEVER touches Browser tab)
+10. "web_fetch": {"url": "https://...", "start_line": 1, "end_line": 150, "query": "optional filter", "discover_llms": false} (headless URL/llms.txt reader as clean Markdown; NEVER touches Browser tab)
+11. "browse_web": {"url": "http://localhost:3000"} (ONLY for opening a local app or visual preview in MagNum's right-side Browser tab)
+12. "read_page": {"start_line": 1, "end_line": 150} (reads the currently open Browser tab preview)
+13. "finish": {"summary": "Markdown response in user's language (identifiers in backticks, no HTML tags)"}
 `;
 
 function unescapeJsonString(str) {
@@ -150,7 +152,7 @@ function extractBalancedJson(str, startIdx) {
   return '';
 }
 
-const KNOWN_JSON_KEYS_RE = /^["«“„]\s*(?:thought|action|params|patches|file|path|file_path|filename|search|replace|old|old_code|find|new|new_code|replacement|content|code|text|files|paths|ranges|start_line|end_line|query|pattern|q|root|command|cmd|depth|url|summary|answer|message|overwrite)\s*["»”„“]\s*:/i;
+const KNOWN_JSON_KEYS_RE = /^["«“„]\s*(?:thought|action|params|patches|file|path|file_path|filename|search|replace|old|old_code|find|new|new_code|replacement|content|code|text|files|paths|ranges|start_line|end_line|query|pattern|q|root|command|cmd|depth|url|summary|answer|message|overwrite|library|language|fetch_top|discover_llms)\s*["»”„“]\s*:/i;
 const OPEN_QUOTES = new Set(['"', '«', '“', '„']);
 const ALL_QUOTES = new Set(['"', '«', '»', '“', '”', '„']);
 
@@ -261,7 +263,7 @@ function looksLikeSmartQuotedJson(str) {
   return /[«»“”„]\s*(?:thought|action|params|summary|files|file|search|replace|content|command|query)\s*[«»“”„]\s*:/i.test(str);
 }
 
-const STRUCTURAL_NEXT_KEYS_RE = /^"(?:thought|action|params|patches|file|path|file_path|filename|search|replace|old|old_code|find|new|new_code|replacement|content|code|text|files|paths|ranges|start_line|end_line|query|pattern|q|root|command|cmd|depth|url|summary|answer|message|overwrite)"\s*:/i;
+const STRUCTURAL_NEXT_KEYS_RE = /^"(?:thought|action|params|patches|file|path|file_path|filename|search|replace|old|old_code|find|new|new_code|replacement|content|code|text|files|paths|ranges|start_line|end_line|query|pattern|q|root|command|cmd|depth|url|summary|answer|message|overwrite|library|language|fetch_top|discover_llms)"\s*:/i;
 
 function isLikelyJsonClosingQuote(json, quoteIdx, stack, maybeKey) {
   let j = quoteIdx + 1;
@@ -512,11 +514,19 @@ const AGENT_STRINGS = {
     patchesLabel: (a, b) => `Applied patches (${a}/${b}):`,
     patchOk: 'patch applied successfully.',
     patchErr: (m) => `error - ${m}`,
+    createLabel: 'Created file:',
+    createOk: 'file created successfully.',
+    createOverwriteOk: 'file written successfully.',
+    statusWaitCreate: (file) => `Waiting for user approval to write ${file}...`,
     rejected: (f) => `Changes to \`${f}\` were rejected by the user.`,
     cmdRejected: (c) => `Command \`${c}\` was rejected by the user.`,
     listedDir: 'Listed directory:',
     browsed: 'Browsed:',
     readPage: 'Read page:',
+    webSearchLabel: 'Searched web:',
+    webFetchLabel: 'Fetched page:',
+    statusWebSearching: (q) => `Deep searching: ${q}`,
+    statusWebFetching: (u) => `Reading page: ${u}`,
     creatingFileMsg: (f) => `Creating file: ${f}`,
     execCmdMsg: (c) => `Executing command: ${c}`,
     completedFallback: 'Completed successfully.',
@@ -561,11 +571,19 @@ const AGENT_STRINGS = {
     patchesLabel: (a, b) => `اعمال پچ‌ها (${a}/${b}):`,
     patchOk: 'تغییرات با موفقیت اعمال شد.',
     patchErr: (m) => `خطا - \u200F${m}\u200F`,
+    createLabel: 'ساخت فایل:',
+    createOk: 'فایل با موفقیت ساخته شد.',
+    createOverwriteOk: 'فایل با موفقیت بازنویسی شد.',
+    statusWaitCreate: (file) => `در انتظار تأیید کاربر برای نوشتن فایل \u200F${file}\u200F...`,
     rejected: (f) => `تغییرات فایل \u200F\`${f}\`\u200F توسط کاربر لغو شد.`,
     cmdRejected: (c) => `اجرای دستور \u200F\`${c}\`\u200F توسط کاربر رد شد.`,
     listedDir: 'فهرست پوشه:',
     browsed: 'مرور صفحه:',
     readPage: 'خواندن صفحه:',
+    webSearchLabel: 'جستجوی وب:',
+    webFetchLabel: 'مطالعه صفحه:',
+    statusWebSearching: (q) => `در حال جستجوی عمیق: \u200F${q}\u200F`,
+    statusWebFetching: (u) => `در حال مطالعه صفحه: \u200F${u}\u200F`,
     creatingFileMsg: (f) => `ساخت فایل: \u200F${f}\u200F`,
     execCmdMsg: (c) => `اجرای دستور: \u200F${c}\u200F`,
     completedFallback: 'عملیات با موفقیت انجام شد.',
@@ -634,11 +652,12 @@ function taskReminderBlock(task) {
 const CONFUSED_FINISH_RE = /not (?:yet )?(?:been )?(?:provided|shared|attached|uploaded)|no (?:task|request) (?:was |has been )?(?:provided|specified|given)|don't have access|do not have access|no access to (?:your |the )?(?:local )?(?:files|workspace|filesystem|pc|directory)|unable to access (?:your |the )?(?:files|workspace|filesystem)|i (?:cannot|can't) (?:access|see|read|edit|modify) (?:your |the )?(?:local )?(?:files|workspace|filesystem|directory)|haven't been (?:shared|provided)|please (?:provide|share|upload|paste|send) (?:the |your )?(?:file|files|code|project|content|workspace)|in my (?:own )?(?:environment|sandbox)|دسترسی (?:به فایل(?:‌ها)? )?ندارم|به فایل‌های (?:پروژه|شما|سیستم) دسترسی ندارم|امکان دسترسی به (?:فایل|سیستم) ندارم|فایلی (?:ارسال|پیوست|بارگذاری|آپلود) نشده|لطفاً (?:فایل|کد|محتوا|پروژه).*?(?:بارگذاری|آپلود|ارسال|بفرستید|قرار دهید)/i;
 
 class CodingAgent {
-  constructor(driver, tools, onEvent = null, browser = null) {
+  constructor(driver, tools, onEvent = null, browser = null, research = null) {
     this.driver = driver;
     this.tools = tools;
     this.onEvent = onEvent;
     this.browser = browser;
+    this.research = research;
     this.isStopped = false;
     this._stoppedBySessionExpiry = false;
     this._sessionExpiryNotified = false;
@@ -655,6 +674,11 @@ class CodingAgent {
     this.commandsExecuted = 0;
     this.prematureFinishRetries = 0;
     this.lang = 'en';
+    this.settings = {};
+  }
+
+  updateSettings(s = {}) {
+    this.settings = { ...this.settings, ...s };
   }
 
   L() {
@@ -810,7 +834,7 @@ class CodingAgent {
       if (!m) return null;
       const start = m.index + m[0].length;
       const rest = src.slice(start);
-      const nextKey = rest.match(/"\s*,\s*"(?:thought|action|params|file|path|search|replace|content|command|cmd|query|root|depth|url|summary|answer|message|files|ranges|start_line|end_line)"\s*:/i);
+      const nextKey = rest.match(/"\s*,\s*"(?:thought|action|params|file|path|search|replace|content|command|cmd|query|root|depth|url|summary|answer|message|files|ranges|start_line|end_line|library|language|fetch_top|discover_llms)"\s*:/i);
       if (nextKey) return unescapeJsonString(rest.slice(0, nextKey.index));
       const tail = rest.match(/"\s*\}\s*(?:\}\s*)?(?:`{3,}[\s\S]*)?$/);
       if (tail) return unescapeJsonString(rest.slice(0, tail.index));
@@ -891,6 +915,42 @@ class CodingAgent {
         params: {
           path: pMatch ? unescapeJsonString(pMatch[1]) : '.',
           depth: dMatch ? Number(dMatch[1]) : undefined
+        }
+      };
+    }
+
+    if (action === 'web_search') {
+      const qMatch = text.match(/"(?:query|q)"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const libMatch = text.match(/"library"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const langMatch = text.match(/"language"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const ftMatch = text.match(/"fetch_top"\s*:\s*(\d+)/);
+      return {
+        thought,
+        action: 'web_search',
+        params: {
+          query: qMatch ? unescapeJsonString(qMatch[1]) : (extractLooseStringField(text, 'query|q') || ''),
+          library: libMatch ? unescapeJsonString(libMatch[1]) : undefined,
+          language: langMatch ? unescapeJsonString(langMatch[1]) : undefined,
+          fetch_top: ftMatch ? Number(ftMatch[1]) : undefined
+        }
+      };
+    }
+
+    if (action === 'web_fetch') {
+      const uMatch = text.match(/"url"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const qMatch = text.match(/"query"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      const sMatch = text.match(/"start_line"\s*:\s*(\d+)/);
+      const eMatch = text.match(/"end_line"\s*:\s*(\d+)/);
+      const llmsMatch = text.match(/"discover_llms"\s*:\s*(true|false)/i);
+      return {
+        thought,
+        action: 'web_fetch',
+        params: {
+          url: uMatch ? unescapeJsonString(uMatch[1]) : '',
+          query: qMatch ? unescapeJsonString(qMatch[1]) : undefined,
+          start_line: sMatch ? Number(sMatch[1]) : undefined,
+          end_line: eMatch ? Number(eMatch[1]) : undefined,
+          discover_llms: llmsMatch ? llmsMatch[1].toLowerCase() === 'true' : undefined
         }
       };
     }
@@ -995,6 +1055,7 @@ class CodingAgent {
   }
 
   async run(task, options = {}) {
+    this.settings = options.settings || this.settings || {};
     this.isStopped = false;
     this._stoppedBySessionExpiry = false;
     this._sessionExpiryNotified = false;
@@ -1658,17 +1719,78 @@ MANDATORY FORMAT: Reply ONLY with ONE fenced \`\`\`json code block (first line M
         }
 
         consecutiveMalformedRetries = 0;
-        console.log(`📄 Creating file: ${file}`);
-        this.emit('agent_message', {
-          role: 'agent',
-          text: fullThought || this.L().creatingFileMsg(file),
-          thought: fullThought,
-          action: 'create_file',
-          file
-        });
-        this.emit('agent_status', { text: this.L().statusCreatingFile(file) });
+        lastReadSignature = null;
+
+        const snap = await this.tools.snapshotFileBeforeCreate(file);
+        const normFile = snap.relPath || file;
+        const isNewFile = !snap.existed;
+        const editEntry = {
+          file: normFile,
+          search: snap.existed && !snap.isBinary ? (snap.content ?? '') : null,
+          replace: content,
+          isNew: isNewFile
+        };
+
+        const blockedByDeletionGuard = Boolean(
+          this.tools.settings?.fileDeletionProtection &&
+          snap.existed &&
+          snap.size > 0 &&
+          String(content ?? '').trim() === ''
+        );
+
+        const isAutoApply = Boolean(options.autoApplyPatch);
+        if (!isAutoApply && snap.allowed && !blockedByDeletionGuard) {
+          this.emit('agent_status', { text: this.L().statusWaitCreate(normFile) });
+
+          this.emit('patch_proposed', {
+            file: normFile,
+            search: editEntry.search,
+            replace: editEntry.replace,
+            patch: editEntry,
+            patches: [editEntry]
+          });
+
+          const approved = await new Promise(resolve => {
+            this.patchResolver = resolve;
+          });
+
+          if (!approved) {
+            toolFeedback = `TOOL RESULT: The user REJECTED creating/writing \`${normFile}\`. Explain alternatives or call "finish".`;
+            this.emit('agent_message', {
+              role: 'agent',
+              text: L.rejected(normFile),
+              thought: fullThought,
+              action: 'create_file',
+              file: normFile,
+              files: [normFile]
+            });
+            lastSentMessage = toolFeedback;
+            await this.driver.sendMessage(toolFeedback, { provider: options.provider, lang: this.lang });
+            continue;
+          }
+        }
+
+        console.log(`📄 Creating file: ${normFile}`);
+        this.emit('agent_status', { text: this.L().statusCreatingFile(normFile) });
         const createResult = await this.tools.createFile(file, content);
         if (createResult && createResult.success) this.mutationsApplied++;
+
+        const userFacingText = createResult && createResult.success
+          ? `**${L.createLabel}**\n• \`${normFile}\`: ${isNewFile ? L.createOk : L.createOverwriteOk}`
+          : `**${L.createLabel}**\n• \`${normFile}\`: ${L.patchErr((createResult && createResult.error) || 'failed')}`;
+
+        this.emit('agent_message', {
+          role: 'agent',
+          text: userFacingText,
+          thought: fullThought,
+          action: 'create_file',
+          file: normFile,
+          files: [normFile],
+          result: createResult,
+          isNewFile,
+          newContent: createResult && createResult.success ? content : undefined,
+          edits: createResult && createResult.success ? [editEntry] : []
+        });
 
         toolFeedback = `TOOL RESULT:\n\`\`\`json\n${JSON.stringify(createResult, null, 2)}\n\`\`\``;
       }
@@ -1681,7 +1803,22 @@ MANDATORY FORMAT: Reply ONLY with ONE fenced \`\`\`json code block (first line M
         } else {
           console.log(`💻 Executing terminal command: ${command}`);
 
-          const isAutoApprove = Boolean(options.autoApproveCommand);
+          const cmdLower = command.trim().toLowerCase();
+          const allowlist = Array.isArray(this.settings.commandAllowlist) ? this.settings.commandAllowlist : [];
+          const denylist = Array.isArray(this.settings.commandDenylist) ? this.settings.commandDenylist : [];
+          const hasShellChain = /&&|\|\||[;|`><]|\$\(/.test(command);
+          const matchDeny = (list) => list.some(p => {
+            const tok = String(p || '').trim().toLowerCase();
+            return tok && (cmdLower === tok || cmdLower.startsWith(tok + ' ') || cmdLower.includes(tok));
+          });
+          const matchAllow = (list) => !hasShellChain && list.some(p => {
+            const tok = String(p || '').trim().toLowerCase();
+            return tok && (cmdLower === tok || cmdLower.startsWith(tok + ' '));
+          });
+          const DESTRUCTIVE_RE = /(?:^|[;&|]\s*)(?:rm|del|erase|rd|rmdir|remove-item|ri|unlink|format)\b|git\s+(?:reset\s+--hard|clean\s+-[a-z]*f)/i;
+          const isDenied = matchDeny(denylist) || (this.settings.fileDeletionProtection !== false && DESTRUCTIVE_RE.test(command));
+          const isAllowed = !isDenied && matchAllow(allowlist);
+          const isAutoApprove = !isDenied && (Boolean(options.autoApproveCommand) || isAllowed);
 
           if (!isAutoApprove) {
             this.emit('agent_status', { text: this.L().statusWaitCmd });
@@ -1719,11 +1856,136 @@ MANDATORY FORMAT: Reply ONLY with ONE fenced \`\`\`json code block (first line M
           toolFeedback = `TOOL RESULT:\n\`\`\`json\n${JSON.stringify(execResult, null, 2)}\n\`\`\``;
         }
       }
+      else if (decision.action === 'web_search') {
+        if (this.settings.webSearchTool === false) {
+          toolFeedback = 'TOOL RESULT: Web Search tool is disabled in Settings.';
+        } else if (!this.research) {
+          toolFeedback = 'TOOL RESULT: Headless research engine is not available.';
+        } else {
+          const q = String(decision.params?.query || decision.params?.q || '').trim();
+          if (!q) {
+            toolFeedback = 'TOOL RESULT: Error - "query" parameter is required for web_search.';
+          } else {
+            let approved = true;
+            if (this.settings.autoAcceptWebSearch === false) {
+              this.emit('agent_status', { text: this.L().statusWaitCmd });
+              this.emit('command_proposed', { command: `[WebSearch] ${q}` });
+              approved = await new Promise(resolve => { this.commandResolver = resolve; });
+            }
+            if (!approved) {
+              toolFeedback = `TOOL RESULT: The user REJECTED web_search for "${q}".`;
+              lastSentMessage = toolFeedback;
+              await this.driver.sendMessage(toolFeedback, { provider: options.provider, lang: this.lang });
+              continue;
+            }
+            this.emit('agent_status', { text: this.L().statusWebSearching(q) });
+            const res = await this.research.search({
+              query: q,
+              library: decision.params?.library || '',
+              language: decision.params?.language || '',
+              fetch_top: decision.params?.fetch_top ?? 2
+            });
+            if (res.error) {
+              toolFeedback = `TOOL RESULT: ${res.error}`;
+            } else {
+              const totalCount =
+                (Array.isArray(res.officialDocs) ? res.officialDocs.length : 0) +
+                (Array.isArray(res.webResults) ? res.webResults.length : 0);
+              this.emit('agent_message', {
+                role: 'agent',
+                text: `**${this.L().webSearchLabel}** \`${q}\` ${L.results(totalCount)}`,
+                thought: fullThought,
+                action: 'web_search'
+              });
+              const parts = [`TOOL RESULT: WEB SEARCH FOR "${q}"`];
+              if (res.officialDocs?.length) {
+                parts.push('\n=== OFFICIAL DOCUMENTATION ===');
+                for (const d of res.officialDocs) {
+                  parts.push(`[${d.library}] ${d.title}${d.url ? ` (${d.url})` : ''}\n${d.text}`);
+                }
+              }
+              if (res.webResults?.length) {
+                parts.push('\n=== WEB RESULTS ===');
+                res.webResults.forEach((r, idx) => {
+                  parts.push(`${idx + 1}. ${r.title}\n   URL: ${r.url}\n   ${r.snippet}`);
+                });
+              }
+              if (res.deepPages?.length) {
+                parts.push('\n=== AUTO-EXTRACTED PAGE EXCERPTS (Markdown) ===');
+                for (const p of res.deepPages) {
+                  parts.push(`--- PAGE: ${p.title || p.url} (${p.url}) ---\n${p.excerpt}`);
+                }
+              }
+              toolFeedback = parts.join('\n') + '\n\nTip: Use "web_fetch" with a URL (and optional "query" or "start_line"/"end_line") to read more of any page.';
+            }
+          }
+        }
+      }
+      else if (decision.action === 'web_fetch') {
+        if (this.settings.webSearchTool === false) {
+          toolFeedback = 'TOOL RESULT: Web Fetch / Search tool is disabled in Settings.';
+        } else if (!this.research) {
+          toolFeedback = 'TOOL RESULT: Headless research engine is not available.';
+        } else {
+          const targetUrl = String(decision.params?.url || '').trim();
+          const isLocal = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(targetUrl);
+          const needsApproval =
+            (isLocal && this.settings.openLocalLinks === false) ||
+            (!isLocal && (this.settings.browserProtection === true || this.settings.autoAcceptWebSearch === false));
+          if (needsApproval) {
+            this.emit('agent_status', { text: this.L().statusWaitCmd });
+            this.emit('command_proposed', { command: `[WebFetch] ${targetUrl}` });
+            const approved = await new Promise(resolve => { this.commandResolver = resolve; });
+            if (!approved) {
+              toolFeedback = `TOOL RESULT: The user REJECTED fetching "${targetUrl}".`;
+              lastSentMessage = toolFeedback;
+              await this.driver.sendMessage(toolFeedback, { provider: options.provider, lang: this.lang });
+              continue;
+            }
+          }
+          this.emit('agent_status', { text: this.L().statusWebFetching(targetUrl) });
+          const res = await this.research.fetchPage({
+            url: targetUrl,
+            start_line: decision.params?.start_line,
+            end_line: decision.params?.end_line,
+            query: decision.params?.query,
+            discover_llms: Boolean(decision.params?.discover_llms)
+          });
+          if (res.error) {
+            toolFeedback = `TOOL RESULT: ${res.error}`;
+          } else {
+            this.emit('agent_message', {
+              role: 'agent',
+              text: `**${this.L().webFetchLabel}** \`${res.url}\` (${L.linesRange(res.startLine, res.endLine)} / ${res.totalLines})`,
+              thought: fullThought,
+              action: 'web_fetch'
+            });
+            toolFeedback = res.filteredLines
+              ? `TOOL RESULT: FILTERED EXCERPT FROM ${res.url}\nTITLE: ${res.title}\n${res.filteredLines}`
+              : `TOOL RESULT: PAGE MARKDOWN (${res.url})\nTITLE: ${res.title}\nTOTAL LINES: ${res.totalLines} | SHOWING ${res.startLine}-${res.endLine}:\n${res.windowText}`;
+          }
+        }
+      }
       else if (decision.action === 'browse_web') {
-        if (!this.browser) {
+        if (this.settings.webSearchTool === false) {
+          toolFeedback = 'TOOL RESULT: Web Search / Browser tool is disabled in Settings.';
+        } else if (!this.browser) {
           toolFeedback = 'TOOL RESULT: Embedded browser is not available in this environment.';
         } else {
           const target = decision.params?.url || decision.params?.query || '';
+          const isLocal = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(String(target).trim());
+          const needsApproval = !isLocal && (this.settings.browserProtection === true || this.settings.autoAcceptWebSearch === false);
+          if (needsApproval) {
+            this.emit('agent_status', { text: this.L().statusWaitCmd });
+            this.emit('command_proposed', { command: '[Browser] ' + target });
+            const approved = await new Promise(resolve => { this.commandResolver = resolve; });
+            if (!approved) {
+              toolFeedback = `TOOL RESULT: The user REJECTED browsing to "${target}".`;
+              lastSentMessage = toolFeedback;
+              await this.driver.sendMessage(toolFeedback, { provider: options.provider, lang: this.lang });
+              continue;
+            }
+          }
           console.log(`🌐 Browsing: ${target}`);
           this.emit('agent_status', { text: this.L().statusBrowsing(target) });
           const res = await this.browser.navigate(target);
@@ -1737,7 +1999,9 @@ MANDATORY FORMAT: Reply ONLY with ONE fenced \`\`\`json code block (first line M
         }
       }
       else if (decision.action === 'read_page') {
-        if (!this.browser) {
+        if (this.settings.webSearchTool === false) {
+          toolFeedback = 'TOOL RESULT: Web Search / Browser tool is disabled in Settings.';
+        } else if (!this.browser) {
           toolFeedback = 'TOOL RESULT: Embedded browser is not available in this environment.';
         } else {
           const start = typeof decision.params?.start_line === 'number' ? decision.params.start_line : 1;
@@ -1754,7 +2018,7 @@ MANDATORY FORMAT: Reply ONLY with ONE fenced \`\`\`json code block (first line M
         }
       }
       else {
-        toolFeedback = `Unknown action: "${decision.action}". Choose one of: "read_files", "read_file", "continue_reading", "search_code", "list_dir", "patch_file", "create_file", "execute_command", "browse_web", "read_page", "finish".`;
+        toolFeedback = `Unknown action: "${decision.action}". Choose one of: "read_files", "read_file", "continue_reading", "search_code", "list_dir", "patch_file", "create_file", "execute_command", "web_search", "web_fetch", "browse_web", "read_page", "finish".`;
       }
 
       if (this.isStopped) break;

@@ -503,10 +503,16 @@ class DeepSeekDriver {
       const pastedCount = Math.max(pasteOrigBtns.length, pastedLabels.length);
       const cardCount = Math.max(topCards.length, pastedCount);
 
-      const sendBtn = Array.from(composerShell.querySelectorAll('div[role="button"], button')).reverse().find(b => {
+      let sendBtn = Array.from(composerShell.querySelectorAll('div[role="button"], button')).reverse().find(b => {
         const cls = (b.className || '').toString();
         return cls.includes('ds-button--primary') && cls.includes('ds-button--circle');
       });
+      if (!sendBtn) {
+        sendBtn = Array.from(document.querySelectorAll('div[role="button"], button')).reverse().find(b => {
+          const cls = (b.className || '').toString();
+          return cls.includes('ds-button--primary') && cls.includes('ds-button--circle');
+        });
+      }
       const sendReady = Boolean(
         sendBtn &&
         !sendBtn.hasAttribute('disabled') &&
@@ -666,6 +672,15 @@ try {
 
     const clickedInput = await this.humanClick(input);
     if (!clickedInput) await input.focus().catch(() => {});
+    await this.page.evaluate(() => {
+      const el = Array.from(document.querySelectorAll('#chat-input, textarea, [contenteditable="true"]'))
+        .reverse()
+        .find(e => {
+          const r = e.getBoundingClientRect();
+          return r && r.width > 10 && r.height > 10;
+        });
+      if (el) el.focus();
+    }).catch(() => {});
     await this.page.waitForTimeout(Math.floor(Math.random() * 140) + 120);
 
     const preSnap = (await this._getComposerState()) || { valLen: 0, pastedCount: 0, cardCount: 0, sendReady: false };
@@ -683,6 +698,7 @@ try {
       const ok = await this._waitForPasteAccepted(preSnap, fullText.length, 600);
       if (ok) return preSnap;
     } else {
+      await input.focus().catch(() => {});
       const osPasted = await this._pasteViaOsClipboard(fullText);
       if (osPasted && await this._waitForPasteAccepted(preSnap, fullText.length, 1500)) {
         return preSnap;
@@ -892,22 +908,31 @@ try {
           if (!svg) return false;
           return Array.from(svg.querySelectorAll('rect')).some(r => !r.closest('clipPath, defs'));
         };
+        let composerRoot = inputEl ? inputEl.parentElement : document;
+        for (let i = 0; i < 6 && composerRoot; i++) {
+          if (composerRoot.querySelector('.ds-button--primary.ds-button--circle')) break;
+          composerRoot = composerRoot.parentElement;
+        }
+        if (!composerRoot) composerRoot = document;
         const chatVal = inputEl ? ((inputEl.value !== undefined ? inputEl.value : inputEl.innerText) || '').trim() : '';
         let isStopButtonActive = false;
-        for (const b of document.querySelectorAll('button, div[role="button"]')) {
-          if (!visible(b) || !enabled(b)) continue;
-          const cls = (b.className || '').toString();
-          const aria = (b.getAttribute('aria-label') || b.getAttribute('title') || '').toLowerCase();
-          const svg = b.querySelector('svg');
-          if (/stop/i.test(aria) || hasStopRect(svg)) {
-            isStopButtonActive = true;
-            break;
-          }
-          if (cls.includes('ds-button--primary') && cls.includes('ds-button--circle') && chatVal === '') {
-            const html = svg ? svg.innerHTML : '';
-            if (!html.includes('M8.3125 0.980206')) {
-              isStopButtonActive = true;
-              break;
+        for (const b of document.querySelectorAll('button[aria-label*="stop" i], div[role="button"][aria-label*="stop" i]')) {
+          if (visible(b) && enabled(b)) { isStopButtonActive = true; break; }
+        }
+        if (!isStopButtonActive) {
+          for (const b of composerRoot.querySelectorAll('button, div[role="button"]')) {
+            if (!visible(b) || !enabled(b)) continue;
+            const cls = (b.className || '').toString();
+            const svg = b.querySelector('svg');
+            if (cls.includes('ds-button--primary') && cls.includes('ds-button--circle')) {
+              if (hasStopRect(svg)) { isStopButtonActive = true; break; }
+              if (chatVal === '') {
+                const html = svg ? svg.innerHTML : '';
+                if (!html.includes('M8.3125 0.980206')) {
+                  isStopButtonActive = true;
+                  break;
+                }
+              }
             }
           }
         }
@@ -1505,8 +1530,7 @@ try {
     
     if (!this.page || this.page.isClosed()) return true;
     
-    if (!targetUrl) return false;
-    if (!targetUrl.includes('/chat/')) return true;
+    if (!targetUrl || !targetUrl.includes('/chat/')) return true;
     try {
       
       const normUrl = (u) => String(u || '').split('?')[0].split('#')[0].replace(/\/$/, '');
@@ -1527,15 +1551,20 @@ try {
       
       
       const verdict = await this.page.evaluate(() => {
-        const bodyText = document.body ? document.body.innerText.trim() : '';
+        const clone = document.body ? document.body.cloneNode(true) : null;
+        if (clone) {
+          clone.querySelectorAll('[data-virtual-list-item-key], .ds-message, .ds-markdown, pre, code').forEach(el => el.remove());
+        }
+        const chromeText = ((clone && clone.innerText) || '').trim();
+        const turns = document.querySelectorAll('[data-virtual-list-item-key], .ds-message').length;
         const hasErrorElement = !!document.querySelector(
           '[class*="not-found"], [class*="notFound"], [class*="error-page"], [class*="errorPage"], [class*="empty-page"]'
         );
-        const hasMarker = /session does not exist|conversation not found|chat not found|page not found|404/i.test(bodyText);
-        return { hasErrorElement, hasMarker, isShort: bodyText.length < 300 };
+        const hasMarker = /session does not exist|conversation not found|chat not found|page not found|404/i.test(chromeText);
+        return { hasErrorElement, hasMarker, isShort: chromeText.length < 300, turns };
       });
       if (verdict.hasErrorElement) return false;
-      if (verdict.hasMarker && verdict.isShort) return false;
+      if (verdict.hasMarker && (verdict.isShort || verdict.turns === 0)) return false;
       return true;
     } catch {
       

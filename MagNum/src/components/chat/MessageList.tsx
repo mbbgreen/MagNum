@@ -40,6 +40,12 @@ function isSuccessfulPatchReport(m: ChatMessage): boolean {
   return ok === total;
 }
 
+function isSuccessfulCreateReport(m: ChatMessage): boolean {
+  if (m.role !== 'agent' || m.action !== 'create_file') return false;
+  if (!Array.isArray(m.edits) || m.edits.length === 0) return false;
+  return /file (?:created|written) successfully\.|فایل با موفقیت (?:ساخته|بازنویسی) شد\./.test(m.text || '');
+}
+
 interface ToolInfo {
  kind: 'read' | 'search' | 'patch' | 'create' | 'command' | 'continue';
  label: string;
@@ -72,14 +78,17 @@ function getToolInfo(m: ChatMessage, t: any, lang: Language = 'en'): ToolInfo | 
     case 'patch_file':
       return { kind: 'patch', label: t.edited };
     case 'create_file': {
-      const f = m.file || (m.text.match(/Creating file:\s*(.+)/) || [])[1] || '';
-      const fc = f.trim();
- return {
- kind: 'create',
- label: t.toolCreate,
- meta: fc || undefined,
- fileEntries: fc ? [{ file: fc }] : undefined
- };
+      if (Array.isArray(m.edits) && m.edits.length > 0) {
+        return { kind: 'create', label: t.toolCreate };
+      }
+      const f = m.file || (Array.isArray(m.files) && m.files[0]) || (m.text.match(/(?:Creating file|ساخت فایل):\s*(.+)/) || [])[1] || '';
+      const fc = f.trim().replace(/^`|`$/g, '');
+      return {
+        kind: 'create',
+        label: t.toolCreate,
+        meta: fc || undefined,
+        fileEntries: fc ? [{ file: fc }] : undefined
+      };
     }
     case 'execute_command': {
       const c = m.command || (m.text.match(/Executing command:\s*(.+)/) || [])[1] || '';
@@ -92,6 +101,14 @@ function getToolInfo(m: ChatMessage, t: any, lang: Language = 'en'): ToolInfo | 
     case 'browse_web': {
       const um = m.text.match(/\(([^)]+)\)\s*$/);
       return { kind: 'search', label: t.toolBrowse, meta: um ? um[1] : undefined };
+    }
+    case 'web_search': {
+      const qm = m.text.match(/`([^`]+)`/);
+      return { kind: 'search', label: t.toolWebSearch, meta: qm ? qm[1] : undefined };
+    }
+    case 'web_fetch': {
+      const um = m.text.match(/`([^`]+)`/);
+      return { kind: 'read', label: t.toolWebFetch, meta: um ? um[1] : undefined };
     }
     case 'read_page':
       return { kind: 'read', label: t.toolReadPage };
@@ -126,6 +143,7 @@ interface MessageListProps {
   networkRetry?: { attempt: number; max: number } | null;
   captchaRequired?: string | null;
   sessionId?: string | null;
+  toolDensity?: 'compact' | 'detailed';
   inputBar?: React.ReactNode;
 }
 
@@ -190,6 +208,7 @@ export const MessageList: React.FC<MessageListProps> = ({
   networkRetry = null,
   captchaRequired = null,
   sessionId = null,
+  toolDensity = 'compact',
   inputBar
 }) => {
   const t = translations[lang];
@@ -333,8 +352,8 @@ export const MessageList: React.FC<MessageListProps> = ({
       <div style={{ flex: 1, overflow: 'hidden', display: 'flex', minHeight: 0 }}>
         <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden' }}>
           <div style={{ flex: 1, minHeight: 0, position: 'relative', display: 'flex', flexDirection: 'column' }}>
-            <div ref={containerRef} onScroll={handleScroll} style={{ flex: 1, overflowY: 'auto', padding: '20px 24px 60px' }}>
-              <div data-chat-messages="1" style={{ maxWidth: 780, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
+            <div ref={containerRef} onScroll={handleScroll} style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '20px 24px 60px' }}>
+              <div data-chat-messages="1" style={{ width: '100%', minWidth: 0, maxWidth: 'var(--chat-max-width, 780px)', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
                 {hasMoreMessages && (
                   <div style={{ display: 'flex', justifyContent: 'center' }}>
                     <button
@@ -380,32 +399,33 @@ export const MessageList: React.FC<MessageListProps> = ({
                         {cleanText && <span style={{ whiteSpace: 'pre-wrap', flex: 1, minWidth: 0, wordBreak: 'break-word', overflowWrap: 'anywhere' }}>{cleanText}</span>}
                       </div>
                       {onReRunPrompt && (
-                        <button
-                          className="msg-rerun mg-icon-btn"
-                          onClick={() => onReRunPrompt(cleanText, skillId)}
-                          title={t.rerunPrompt}
-                          style={{ position: 'absolute', top: 6, insetInlineEnd: 6, color: 'var(--text-dim)', padding: 4, borderRadius: 5 }}
-                        >
-                          <RotateCcw size={12} />
-                        </button>
+                        <Tooltip content={t.rerunPrompt} position="top">
+                          <button
+                            className="msg-rerun mg-icon-btn"
+                            onClick={() => onReRunPrompt(cleanText, skillId)}
+                            style={{ position: 'absolute', top: 6, insetInlineEnd: 6, color: 'var(--text-dim)', padding: 4, borderRadius: 5 }}
+                          >
+                            <RotateCcw size={12} />
+                          </button>
+                        </Tooltip>
                       )}
                     </div>
                   ) : (
-                    <div key={m.id} data-message-id={m.id} className="mg-msg-in" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div key={m.id} data-message-id={m.id} className="mg-msg-in" style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                       {m.thought && (
                         <div>
                           <button
                             dir={isFa ? 'rtl' : 'ltr'}
-                            onClick={() => setOpenThoughts(s => ({ ...s, [m.id]: !s[m.id] }))}
+                            onClick={() => setOpenThoughts(s => ({ ...s, [m.id]: !(s[m.id] ?? (toolDensity === 'detailed')) }))}
                             className="hover-bright"
                             style={{ display: 'flex', alignItems: 'center', gap: 5, background: 'transparent', border: 'none', color: 'var(--text-dim)', fontSize: 12, cursor: 'pointer', padding: 0 }}
                           >
-                            <span className="mg-chevron" data-open={openThoughts[m.id] ? 'true' : 'false'}>
+                            <span className="mg-chevron" data-open={(openThoughts[m.id] ?? (toolDensity === 'detailed')) ? 'true' : 'false'}>
                               <ChevronRight size={12} style={{ transform: isFa ? 'rotate(180deg)' : 'none' }} />
                             </span>
                             <span style={{ fontWeight: 500 }}>{t.thoughtLabel}</span>
                           </button>
-                          <CollapsibleBlock open={Boolean(openThoughts[m.id])} durationMs={200}>
+                          <CollapsibleBlock open={openThoughts[m.id] ?? (toolDensity === 'detailed')} durationMs={200}>
                             <div
                               className="selectable-text"
                               style={{ margin: '4px 0 2px 17px', color: 'var(--text-dim)', fontSize: 12, lineHeight: 1.7, whiteSpace: 'pre-wrap', maxHeight: 220, overflowY: 'auto' }}
@@ -420,22 +440,26 @@ export const MessageList: React.FC<MessageListProps> = ({
                         if (!info) {
                           const shouldAnimate = m.id === animateId && (Date.now() - (m.ts || 0)) < 5000;
                           return (
-                            <div className="selectable-text">
+                            <div className="selectable-text" style={{ minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
                               {shouldAnimate ? <AnimatedMarkdown content={m.text} /> : <MarkdownRenderer content={m.text} />}
                             </div>
                           );
                         }
-                        const hasDetail = info.kind === 'patch' ? !isSuccessfulPatchReport(m) : Boolean(m.text);
+                        const hasDetail = info.kind === 'patch'
+                          ? !isSuccessfulPatchReport(m)
+                          : info.kind === 'create'
+                            ? !isSuccessfulCreateReport(m)
+                            : Boolean(m.text);
                         return (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                             <button
                               dir={isFa ? 'rtl' : 'ltr'}
-                              onClick={() => hasDetail && setOpenTools(s => ({ ...s, [m.id]: !s[m.id] }))}
+                              onClick={() => hasDetail && setOpenTools(s => ({ ...s, [m.id]: !(s[m.id] ?? (toolDensity === 'detailed')) }))}
                               className={hasDetail ? 'hover-bright' : ''}
                               style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'transparent', border: 'none', color: 'var(--text-dim)', fontSize: 12.5, cursor: hasDetail ? 'pointer' : 'default', padding: 0, minWidth: 0, textAlign: 'start' }}
                             >
                               {hasDetail ? (
-                                <span className="mg-chevron" data-open={openTools[m.id] ? 'true' : 'false'}>
+                                <span className="mg-chevron" data-open={(openTools[m.id] ?? (toolDensity === 'detailed')) ? 'true' : 'false'}>
                                   <ChevronRight size={12} style={{ transform: isFa ? 'rotate(180deg)' : 'none' }} />
                                 </span>
                               ) : <span style={{ width: 12 }} />}
@@ -460,14 +484,14 @@ export const MessageList: React.FC<MessageListProps> = ({
                               </span>
                               )}
                             </button>
-                            <CollapsibleBlock open={Boolean(openTools[m.id] && hasDetail)} durationMs={200}>
+                            <CollapsibleBlock open={Boolean((openTools[m.id] ?? (toolDensity === 'detailed')) && hasDetail)} durationMs={200}>
                               <div className="selectable-text" style={{ margin: '2px 0 4px 17px', color: 'var(--text-muted)', fontSize: 12, lineHeight: 1.7, maxHeight: 260, overflowY: 'auto' }}>
                                 <MarkdownRenderer content={m.text} />
                               </div>
                             </CollapsibleBlock>
-                            {info.kind === 'patch' && Array.isArray(m.edits) && m.edits.length > 0 && (
-                              <div style={{ marginLeft: 17 }}>
-                                <EditSummaryRows edits={m.edits} details={editDetails} onRequestIds={onRequestEditsIds} label={t.edited} editsWord={t.editsWord} lang={lang} />
+                            {(info.kind === 'patch' || info.kind === 'create') && Array.isArray(m.edits) && m.edits.length > 0 && (
+                              <div style={{ marginInlineStart: 17 }}>
+                                <EditSummaryRows edits={m.edits} details={editDetails} onRequestIds={onRequestEditsIds} label={info.kind === 'create' ? t.toolCreate : t.edited} iconKind={info.kind === 'create' ? 'create' : 'patch'} editsWord={t.editsWord} defaultOpen={toolDensity === 'detailed'} lang={lang} />
                               </div>
                             )}
                           </div>
@@ -483,12 +507,14 @@ export const MessageList: React.FC<MessageListProps> = ({
                               : <Copy size={13} />}
                           </button>
                           {onReRunPrompt && (
-                            <button onClick={() => {
-                              const lu = lastUserMsgBefore(idx);
-                              if (lu) onReRunPrompt(stripSkillPrefix(lu.text), lu.skill || detectSkillInText(lu.text));
-                            }} className="mg-icon-btn" title={t.regenerate} style={{ color: 'inherit', padding: 3 }}>
-                              <RotateCcw size={13} />
-                            </button>
+                            <Tooltip content={t.regenerate} position="top">
+                              <button onClick={() => {
+                                const lu = lastUserMsgBefore(idx);
+                                if (lu) onReRunPrompt(stripSkillPrefix(lu.text), lu.skill || detectSkillInText(lu.text));
+                              }} className="mg-icon-btn" style={{ color: 'inherit', padding: 3 }}>
+                                <RotateCcw size={13} />
+                              </button>
+                            </Tooltip>
                           )}
                           <span style={{ fontSize: 11.5, color: 'var(--text-dim)', marginLeft: 4 }}>
                             {formatRelativeAgo(m.ts, lang) || m.timestamp || ''}
@@ -532,7 +558,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                       </div>
                     )}
                     {streamingState?.text && (
-                      <div className="selectable-text" style={{ opacity: 0.95, marginLeft: 21 }}>
+                      <div className="selectable-text" style={{ opacity: 0.95, marginLeft: 21, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
                         <MarkdownRenderer content={streamingState.text + '\uE000'} />
                       </div>
                     )}
@@ -545,9 +571,9 @@ export const MessageList: React.FC<MessageListProps> = ({
             <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 70, background: 'linear-gradient(to bottom, rgba(0,0,0,0) 0%, var(--bg-secondary) 85%)', pointerEvents: 'none', zIndex: 6 }} />
 
             {jumpBottomMount.mounted && (
+              <Tooltip content={t.jumpToBottomTip} position="top">
               <button
                 onClick={() => scrollToBottom('smooth')}
-                title={t.jumpToBottomTip}
                 className="mg-btn-primary"
                 style={{
                   position: 'absolute', bottom: 16, left: '50%',
@@ -562,6 +588,7 @@ export const MessageList: React.FC<MessageListProps> = ({
               >
                 <ArrowDown size={15} />
               </button>
+              </Tooltip>
             )}
           </div>
 
@@ -626,9 +653,11 @@ export const MessageList: React.FC<MessageListProps> = ({
                   )}
 
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, padding: '0 4px', marginBottom: 4 }}>
-                    <span title={t.onRepo(repoName)} style={{ fontSize: 10.5, color: 'var(--text-dim)', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
-                      {t.onRepo(repoName)}
-                    </span>
+                    <Tooltip content={t.onRepo(repoName)} position="left">
+                      <span style={{ fontSize: 10.5, color: 'var(--text-dim)', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
+                        {t.onRepo(repoName)}
+                      </span>
+                    </Tooltip>
                     {openTabs.length === 0 && (
                       <Tooltip content={t.collapse} position="left">
                         <button

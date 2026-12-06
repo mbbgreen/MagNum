@@ -75,6 +75,8 @@ interface EmptyStateProps {
   onHideProvider: (p: ProviderName) => void;
   onDisconnectProvider: (p: ProviderName) => void;
   providerLocked?: boolean;
+  showTips?: boolean;
+  submitWithCtrlEnter?: boolean;
   lang?: Language;
 }
 
@@ -109,6 +111,8 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
   onHideProvider,
   onDisconnectProvider,
   providerLocked = false,
+  showTips = true,
+  submitWithCtrlEnter = false,
   lang = 'en'
 }) => {
   const t = translations[lang];
@@ -184,7 +188,10 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
     if (e.key === '/' && inputVal.trim() === '') {
       setIsMenuOpen(true);
     }
-    if (e.key === 'Enter' && !e.shiftKey) {
+    const isSubmitKey = submitWithCtrlEnter
+      ? e.key === 'Enter' && (e.ctrlKey || e.metaKey)
+      : e.key === 'Enter' && !e.shiftKey;
+    if (isSubmitKey) {
       e.preventDefault();
       handleSend();
     }
@@ -440,11 +447,11 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', paddingTop: '4px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', position: 'relative' }}>
+                <Tooltip content={t.addSkillsAttachTitle} position="bottom" disabled={isMenuOpen}>
                 <button
                   ref={plusBtnRef}
                   type="button"
                   onClick={() => setIsMenuOpen(v => !v)}
-                  title={t.addSkillsAttachTitle}
                   className="mg-plus-btn"
                   data-open={isMenuOpen ? 'true' : 'false'}
                   style={{
@@ -463,6 +470,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
                 >
                   <Plus size={15} />
                 </button>
+                </Tooltip>
 
                 {activeSkill && (
                   <span
@@ -589,6 +597,8 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
             </div>
           </div>
 
+          {showTips && (
+          <>
           <div className="mg-hero-chips-enter" dir={isFa ? 'rtl' : 'ltr'} style={{ display: 'flex', gap: '8px', marginTop: '12px', flexWrap: 'wrap', justifyContent: 'center' }}>
             <button className="prompt-chip" onClick={() => selectSkill(skillsList.find(s => s.id === 'plan')!)}>
               {t.planNewIdea} <span dir="ltr" style={{ opacity: 0.5, fontSize: '10px' }}>⇥ Tab</span>
@@ -599,6 +609,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
           </div>
           <div className="mg-hero-hint-enter" dir={isFa ? 'rtl' : 'ltr'} style={{ marginTop: '20px', fontSize: '11px', color: 'var(--text-dim)' }}>
             {t.askHintBefore}
+            <Tooltip content={t.askChipTitle} position="bottom">
             <code
               dir="ltr"
               onClick={() => {
@@ -609,7 +620,6 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
                 }
               }}
               className="hover-bright"
-              title={t.askChipTitle}
               style={{
                 unicodeBidi: 'isolate',
                 color: 'var(--accent-green)',
@@ -623,8 +633,11 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
             >
               /ask
             </code>
+            </Tooltip>
             {t.askHintAfter}
           </div>
+          </>
+          )}
         </div>
       </div>
     </div>

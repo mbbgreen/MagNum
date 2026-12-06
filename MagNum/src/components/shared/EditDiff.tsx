@@ -1,8 +1,8 @@
-import React, { memo, useState } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { EditSummary, EditDetail } from '../../types';
 import { groupEditSummaries, EditGroup } from '../../utils/diff';
-import { AgentIcon } from '../../utils/agentIcons';
+import { AgentIcon, AgentIconKind } from '../../utils/agentIcons';
 import { Language, translations } from '../../i18n/translations';
 import { CollapsibleBlock } from './CollapsibleBlock';
 
@@ -13,6 +13,13 @@ export const DiffView: React.FC<{ detail?: EditDetail; legacy?: boolean; lang?: 
   if (!detail) {
     if (legacy) return <div dir={lang === 'fa' ? 'rtl' : 'ltr'} style={{ padding: '6px 8px', fontSize: 11, color: 'var(--text-dim)' }}>{t.legacyEditNotStored}</div>;
     return <div dir={lang === 'fa' ? 'rtl' : 'ltr'} style={{ padding: '6px 8px', fontSize: 11, color: 'var(--text-dim)' }}>{t.loadingDiff}</div>;
+  }
+  if (detail.diff.length === 0) {
+    return (
+      <div dir={lang === 'fa' ? 'rtl' : 'ltr'} style={{ padding: '6px 8px', fontSize: 11, color: 'var(--text-dim)', border: '1px solid var(--border-subtle)', borderRadius: 6, background: 'var(--bg-code)' }}>
+        {detail.isNew ? t.emptyFileCreated : t.noLineChanges}
+      </div>
+    );
   }
   const lines = detail.diff.slice(0, MAX_RENDER_LINES);
   return (
@@ -36,12 +43,25 @@ interface RowProps {
   details: Record<number, EditDetail>;
   onRequestIds?: (ids: number[]) => void;
   label: string;
+  iconKind?: AgentIconKind;
   editsWord?: string;
   defaultOpen?: boolean;
   lang?: Language;
 }
-export const FileEditsRow: React.FC<RowProps> = memo(({ group, details, onRequestIds, label, editsWord = 'edits', defaultOpen = false, lang = 'en' }) => {
+export const FileEditsRow: React.FC<RowProps> = memo(({ group, details, onRequestIds, label, iconKind = 'patch', editsWord = 'edits', defaultOpen = false, lang = 'en' }) => {
   const [open, setOpen] = useState(defaultOpen);
+
+  useEffect(() => {
+    setOpen(defaultOpen);
+  }, [defaultOpen]);
+
+  useEffect(() => {
+    if (open && onRequestIds) {
+      const missing = group.items.filter(it => it.id != null && !details[it.id]).map(it => it.id);
+      if (missing.length) onRequestIds(missing);
+    }
+  }, [open, group.items, onRequestIds]);
+
   const isFa = lang === 'fa';
   const toggle = () => {
     const next = !open;
@@ -57,7 +77,7 @@ export const FileEditsRow: React.FC<RowProps> = memo(({ group, details, onReques
         <span className="mg-chevron" data-open={open ? 'true' : 'false'}>
           <ChevronRight size={12} style={{ transform: isFa ? 'rotate(180deg)' : 'none' }} />
         </span>
-        <AgentIcon kind="patch" color="var(--accent-green)" />
+        <AgentIcon kind={iconKind} color="var(--accent-green)" />
         <span style={{ fontWeight: 600, flexShrink: 0 }}>{label}</span>
         <span dir="ltr" data-file-path={group.file} className="code-font" style={{ color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{group.file}</span>
         {group.items.length > 1 && <span style={{ fontSize: 10.5, color: 'var(--text-dim)', flexShrink: 0 }}>{group.items.length} {editsWord}</span>}
@@ -82,13 +102,14 @@ export const EditSummaryRows: React.FC<{
   details: Record<number, EditDetail>;
   onRequestIds?: (ids: number[]) => void;
   label: string;
+  iconKind?: AgentIconKind;
   editsWord?: string;
   defaultOpen?: boolean;
   lang?: Language;
-}> = memo(({ edits, details, onRequestIds, label, editsWord, defaultOpen, lang = 'en' }) => (
+}> = memo(({ edits, details, onRequestIds, label, iconKind, editsWord, defaultOpen, lang = 'en' }) => (
   <div>
     {groupEditSummaries(edits).map(g => (
-      <FileEditsRow key={g.file} group={g} details={details} onRequestIds={onRequestIds} label={label} editsWord={editsWord} defaultOpen={defaultOpen} lang={lang} />
+      <FileEditsRow key={g.file} group={g} details={details} onRequestIds={onRequestIds} label={label} iconKind={iconKind} editsWord={editsWord} defaultOpen={defaultOpen} lang={lang} />
     ))}
   </div>
 ));

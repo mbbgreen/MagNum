@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Plus, ArrowUp, RefreshCw, Square, Globe, MonitorOff } from 'lucide-react';
-import { Attachment, ModelProvider, ZaiThinkingLevel } from '../../types';
+import { Tooltip } from '../shared/Tooltip';
+import { Plus, ArrowUp, Square, Globe, MonitorOff } from 'lucide-react';
+import { Attachment, ModelProvider, ZaiThinkingLevel, QueuedPrompt } from '../../types';
 import { alertDialog } from '../modals/AppDialog';
 import { AttachmentPreview } from '../shared/AttachmentViews';
 import { ProviderLogo } from '../shared/ProviderLogo';
@@ -35,6 +36,12 @@ interface ChatInputBarProps {
   onToggleChatgptThink?: () => void;
   onShowBrowser?: () => void;
   onHideBrowser?: () => void;
+  submitWithCtrlEnter?: boolean;
+  newMessageBehavior?: 'queue' | 'interrupt';
+  queuedPrompts?: QueuedPrompt[];
+  onQueuePrompt?: (text: string, attachments: Attachment[]) => void;
+  onRemoveQueued?: (id: string) => void;
+  onInterruptSend?: (text: string, attachments: Attachment[]) => void;
   lang?: Language;
 }
 
@@ -59,6 +66,12 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
   onToggleChatgptThink,
   onShowBrowser,
   onHideBrowser,
+  submitWithCtrlEnter = false,
+  newMessageBehavior = 'queue',
+  queuedPrompts = [],
+  onQueuePrompt,
+  onRemoveQueued,
+  onInterruptSend,
   lang = 'en'
 }) => {
   const t = translations[lang];
@@ -192,15 +205,16 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      if (isRunning) return;
+    const isSubmitKey = submitWithCtrlEnter
+      ? e.key === 'Enter' && (e.ctrlKey || e.metaKey)
+      : e.key === 'Enter' && !e.shiftKey;
+    if (isSubmitKey) {
       e.preventDefault();
       submit();
     }
   };
 
   const submit = () => {
-    if (isRunning) return;
     if (val.length > maxMessageChars) {
       alertDialog({
         title: t.msgTooLongTitle,
@@ -208,17 +222,21 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
       });
       return;
     }
-    if (val.trim() || attachments.length > 0) {
+    if (!val.trim() && attachments.length === 0) return;
+    if (isRunning) {
+      if (newMessageBehavior === 'interrupt' && onInterruptSend) onInterruptSend(val.trim(), attachments);
+      else if (onQueuePrompt) onQueuePrompt(val.trim(), attachments);
+    } else {
       onSend(val.trim(), attachments);
-      setVal('');
-      setAttachments([]);
     }
+    setVal('');
+    setAttachments([]);
   };
 
   const canSend = Boolean(val.trim()) || attachments.length > 0;
 
   return (
-    <div className="mg-inputbar-enter" style={{ padding: '0 24px 10px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, background: 'transparent' }}>
+    <div className="mg-inputbar-enter" style={{ padding: '0 24px 16px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, background: 'transparent' }}>
       <input
         type="file"
         ref={fileInputRef}
@@ -243,7 +261,7 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
         style={{
           '--pc-rgb': PROVIDER_RGB[provider],
           width: '100%',
-          maxWidth: 780,
+          maxWidth: 'var(--chat-max-width, 780px)',
           background: 'var(--bg-surface)',
           border: isDragging ? '1px dashed var(--accent-green)' : '1px solid var(--border-subtle)',
           borderRadius: 22,
@@ -254,6 +272,17 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
           boxShadow: 'var(--shadow-input)'
         } as React.CSSProperties}
       >
+        {queuedPrompts.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: '6px 6px 2px', alignItems: 'center' }}>
+            <span style={{ fontSize: 10.5, color: 'var(--text-dim)', fontWeight: 600 }}>{t.queuedBanner(queuedPrompts.length)}</span>
+            {queuedPrompts.map(q => (
+              <div key={q.id} className="mg-chip-in" style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', padding: '2px 4px 2px 8px', borderRadius: 7, fontSize: 11, display: 'flex', alignItems: 'center', gap: 4, maxWidth: 220 }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{q.text || `[${q.attachments.length} file(s)]`}</span>
+                <button type="button" onClick={() => onRemoveQueued && onRemoveQueued(q.id)} className="mg-icon-btn" style={{ color: 'var(--diff-del-text)', padding: 1, flexShrink: 0 }}>✕</button>
+              </div>
+            ))}
+          </div>
+        )}
         {attachments.length > 0 && (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, padding: '6px 6px 4px', alignItems: 'center' }}>
             <AttachmentPreview
@@ -297,15 +326,16 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
           }}
         />
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <Tooltip content={t.attachFilesTip(MAX_ATTACHMENTS)} position="top">
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            title={t.attachFilesTip(MAX_ATTACHMENTS)}
             className="mg-plus-btn"
             style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--text-muted)', borderRadius: '50%', width: 26, height: 26, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0 }}
           >
             <Plus size={14} />
           </button>
+          </Tooltip>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             {val.length >= charCounterAt && (
               <span className="code-font" style={{ fontSize: 10, flexShrink: 0, color: val.length >= maxMessageChars ? 'var(--diff-del-text)' : 'var(--text-dim)' }}>
@@ -340,82 +370,78 @@ export const ChatInputBar: React.FC<ChatInputBarProps> = ({
                 >
                   <div dir={isFa ? 'rtl' : 'ltr'} style={{ display: 'flex', flexDirection: 'column', gap: 3, padding: 4, background: 'var(--bg-popover)', border: '1px solid var(--border-subtle)', borderRadius: 10, boxShadow: '0 10px 26px var(--shadow-heavy)', minWidth: 150 }}>
                     {onShowBrowser && (
-                      <button
-                        onClick={onShowBrowser}
-                        title={t.showWindowTip}
-                        className="hover-bright"
-                        style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--accent-green)', borderRadius: 7, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}
-                      >
-                        <Globe size={13} />
-                        <span>{t.showWindow}</span>
-                      </button>
+                      <Tooltip content={t.showWindowTip} position="left">
+                        <button
+                          onClick={onShowBrowser}
+                          className="hover-bright"
+                          style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--accent-green)', borderRadius: 7, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}
+                        >
+                          <Globe size={13} />
+                          <span>{t.showWindow}</span>
+                        </button>
+                      </Tooltip>
                     )}
                     {onHideBrowser && (
-                      <button
-                        onClick={onHideBrowser}
-                        title={t.hideWindowTip}
-                        className="hover-bright"
-                        style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--text-muted)', borderRadius: 7, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}
-                      >
-                        <MonitorOff size={13} />
-                        <span>{t.hideWindow}</span>
-                      </button>
+                      <Tooltip content={t.hideWindowTip} position="left">
+                        <button
+                          onClick={onHideBrowser}
+                          className="hover-bright"
+                          style={{ background: 'var(--bg-card)', border: '1px solid var(--border-subtle)', color: 'var(--text-muted)', borderRadius: 7, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap' }}
+                        >
+                          <MonitorOff size={13} />
+                          <span>{t.hideWindow}</span>
+                        </button>
+                      </Tooltip>
                     )}
                   </div>
                 </div>
               )}
+              <Tooltip content={t.modelLockedTip} position="bottom" disabled={modelHover || modelMenuPinned}>
               <button
                 type="button"
                 onClick={() => setModelMenuPinned(p => !p)}
-                title={t.modelLockedTip}
                 className="mg-model-pill"
                 style={{ '--pc-rgb': PROVIDER_RGB[provider] } as React.CSSProperties}
               >
                 <ProviderLogo provider={provider} size={13} />
                 <span style={{ fontWeight: 600 }}>{getProviderDisplayName(provider)}</span>
               </button>
+              </Tooltip>
             </div>
-            {isRunning ? (
-              <button
-                key="stop"
-                type="button"
-                onClick={onStop}
-                title={t.stopTip}
-                className="mg-send-btn mg-pop"
-                style={{ background: '#ef4444', border: 'none', borderRadius: '50%', width: 26, height: 26, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0, boxShadow: '0 3px 12px rgba(239,68,68,0.35)' }}
-              >
-                <Square size={10} fill="#fff" color="#fff" />
-              </button>
-            ) : (
-              <button
+            {isRunning && (
+              <Tooltip key="stop" content={t.stopTip} position="top">
+                <button type="button" onClick={onStop} className="mg-send-btn mg-pop" style={{ background: '#ef4444', border: 'none', borderRadius: '50%', width: 26, height: 26, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', flexShrink: 0, boxShadow: '0 3px 12px rgba(239,68,68,0.35)' }}>
+                  <Square size={10} fill="#fff" color="#fff" />
+                </button>
+              </Tooltip>
+            )}
+            {(!isRunning || canSend) && (
+              <Tooltip
                 key="send"
-                type="button"
-                onClick={submit}
-                disabled={!canSend}
-                className="mg-send-btn"
-                data-active={canSend ? 'true' : 'false'}
-                style={{
-                  background: canSend ? 'var(--accent-green)' : 'var(--bg-card)',
-                  color: canSend ? 'var(--on-accent)' : 'var(--text-dim)',
-                  border: 'none',
-                  borderRadius: '50%',
-                  width: 26,
-                  height: 26,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  cursor: canSend ? 'pointer' : 'default',
-                  flexShrink: 0
-                }}
+                content={isRunning ? (newMessageBehavior === 'interrupt' ? t.interruptTip : t.queueTip) : ''}
+                disabled={!isRunning}
+                position="top"
               >
-                <ArrowUp size={14} />
-              </button>
+                <button
+                  type="button"
+                  onClick={submit}
+                  disabled={!canSend}
+                  className="mg-send-btn"
+                  data-active={canSend ? 'true' : 'false'}
+                  style={{
+                    background: canSend ? 'var(--accent-green)' : 'var(--bg-card)',
+                    color: canSend ? 'var(--on-accent)' : 'var(--text-dim)',
+                    border: 'none', borderRadius: '50%', width: 26, height: 26,
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    cursor: canSend ? 'pointer' : 'default', flexShrink: 0
+                  }}
+                >
+                  <ArrowUp size={14} />
+                </button>
+              </Tooltip>
             )}
           </div>
         </div>
-      </div>
-      <div style={{ width: '100%', maxWidth: 780, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', fontSize: 11, color: 'var(--text-dim)' }}>
-        <RefreshCw size={11} className="hover-bright" style={{ cursor: 'pointer' }} />
       </div>
     </div>
   );

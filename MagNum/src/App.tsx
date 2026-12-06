@@ -1,9 +1,10 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { ModelProvider, RightPanelTab } from './types';
+import { ModelProvider, RightPanelTab, AppSettings, QueuedPrompt } from './types';
 import { ChatGptMemoryModalHost, maybeShowChatGptMemoryNotice } from './components/modals/ChatGptMemoryModal';
 import { Language, translations } from './i18n/translations';
-import { useMagNumSocket } from './hooks/useMagNumSocket';
+import { useMagNumSocket, AgentRunNotice } from './hooks/useMagNumSocket';
+import { loadAppSettings, saveAppSettings, applyAppearanceVars, playNotificationSound, notifyAttention } from './utils/appSettings';
 import { useAnimatedMount } from './hooks/useAnimatedMount';
 import { TopMenuBar } from './components/layout/TopMenuBar';
 import { confirmDialog, AppDialogHost } from './components/modals/AppDialog';
@@ -11,6 +12,7 @@ import { LeftSidebar } from './components/layout/LeftSidebar';
 import { EmptyState } from './components/chat/EmptyState';
 import { MessageList } from './components/chat/MessageList';
 import { ChatInputBar } from './components/chat/ChatInputBar';
+import { InaccessibleChatNotice } from './components/chat/InaccessibleChatNotice';
 import { InspectorDrawer } from './components/inspector/InspectorDrawer';
 import { stripSkillPrefix } from './utils/skills';
 import { FilterModal } from './components/modals/FilterModal';
@@ -18,8 +20,10 @@ import { SettingsView } from './components/settings/SettingsView';
 import { UpdateGate } from './components/update/UpdateGate';
 import { ImageViewerHost } from './components/shared/ImageViewer';
 import { FolderPickerModal } from './components/shared/FolderPickerModal';
+import { LinkPreviewHost } from './components/shared/LinkPreview';
 import { ContextMenuHost, selectAllChatMessages } from './components/modals/ContextMenuHost';
-import { FileResolverContext, buildFileResolver } from './utils/markdown';
+import { FileResolverContext, LinkOpenerContext, buildFileResolver } from './utils/markdown';
+import { embeddedBrowser } from './utils/embeddedBrowser';
 
 import './App.css';
 
@@ -56,6 +60,38 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const settingsMount = useAnimatedMount(isSettingsOpen, 220);
 
+  const [settingsCategory, setSettingsCategory] = useState<'browser' | 'general' | 'appearance' | 'models' | 'agents' | 'codeIntelligence'>('browser');
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => loadAppSettings());
+  const appSettingsRef = useRef(appSettings);
+  useEffect(() => {
+    appSettingsRef.current = appSettings;
+    applyAppearanceVars(appSettings);
+  }, [appSettings]);
+
+  const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]);
+  const pendingInterruptRef = useRef<QueuedPrompt | null>(null);
+  const lastRunEndRef = useRef<'task_finished' | 'task_stopped' | null>(null);
+
+  const handleRunNotice = useCallback((ev: AgentRunNotice) => {
+    const s = appSettingsRef.current;
+    const tCur = translations[(localStorage.getItem('magnum_lang') as Language) || 'en'];
+    if (ev.type === 'task_finished') {
+      lastRunEndRef.current = 'task_finished';
+      if (s.completionSound) playNotificationSound('done');
+      notifyAttention(tCur.notifDoneTitle, tCur.notifDoneBody, s.systemNotifications);
+    } else if (ev.type === 'task_stopped') {
+      lastRunEndRef.current = 'task_stopped';
+    } else if (ev.type === 'approval') {
+      if (s.completionSound) playNotificationSound('warn');
+      notifyAttention(tCur.notifWarnTitle, tCur.notifApprovalBody, s.systemNotifications);
+    } else if (ev.type === 'captcha') {
+      if (s.completionSound) playNotificationSound('warn');
+      notifyAttention(tCur.notifWarnTitle, tCur.notifCaptchaBody, s.systemNotifications);
+    } else if (ev.type === 'error') {
+      notifyAttention(tCur.notifErrorTitle, ev.message || '', s.warningNotifications);
+    }
+  }, []);
+
   const [autoApplyPatch, setAutoApplyPatch] = useState<boolean>(() => {
     const saved = localStorage.getItem('magnum_autopatch');
     return saved === null ? true : saved === '1';
@@ -75,7 +111,15 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
 
   const [language, setLanguage] = useState<Language>(() => {
-    return (localStorage.getItem('magnum_lang') as Language) || 'en';
+    try {
+      const saved = localStorage.getItem('magnum_lang');
+      if (saved === 'fa' || saved === 'en') return saved;
+      const langs = Array.isArray(navigator.languages) && navigator.languages.length
+        ? navigator.languages
+        : [navigator.language || ''];
+      if (String(langs[0] || '').toLowerCase().startsWith('fa')) return 'fa';
+    } catch {}
+    return 'en';
   });
   const t = translations[language];
 
@@ -97,6 +141,7 @@ export default function App() {
     fileTree,
     selectedFileName,
     selectedFileContent,
+    fileMetaMap,
     messages,
     streamingState,
     isRunning,
@@ -147,8 +192,44 @@ export default function App() {
     setFolderPickerNotice,
     browseDir,
     getBackendAuth,
-    downloadWorkspaceFile
-    } = useMagNumSocket((tab) => { if (tab) openRightTab(tab); }, language);
+    downloadWorkspaceFile,
+    inaccessibleChat,
+    isRecheckingChat,
+    recheckChatAccessibility,
+    saveFile,
+    createWorkspaceItem,
+    renameWorkspaceItem,
+    deleteWorkspaceItem
+    } = useMagNumSocket((tab) => { if (tab) openRightTab(tab); }, language, handleRunNotice);
+
+  const updateAppSettings = useCallback((patch: Partial<AppSettings>) => {
+    setAppSettings(prev => {
+      const next = { ...prev, ...patch };
+      saveAppSettings(next);
+      applyAppearanceVars(next);
+      sendAction('update_settings', { settings: next });
+      return next;
+    });
+  }, [sendAction]);
+
+  useEffect(() => {
+    if (isRunning) return;
+    if (pendingInterruptRef.current && lastRunEndRef.current === 'task_stopped') {
+      const next = pendingInterruptRef.current;
+      pendingInterruptRef.current = null;
+      lastRunEndRef.current = null;
+      setTimeout(() => {
+        sendPrompt(next.text, autoApplyPatch, [], ignoredPatterns, next.attachments, next.skillId, !requireCommandApproval);
+      }, 450);
+      return;
+    }
+    if (lastRunEndRef.current === 'task_finished' && queuedPrompts.length > 0) {
+      lastRunEndRef.current = null;
+      const [next, ...rest] = queuedPrompts;
+      setQueuedPrompts(rest);
+      sendPrompt(next.text, autoApplyPatch, [], ignoredPatterns, next.attachments, next.skillId, !requireCommandApproval);
+    }
+  }, [isRunning, queuedPrompts, autoApplyPatch, ignoredPatterns, requireCommandApproval, sendPrompt]);
 
   const handleSelectProvider = useCallback((p: ModelProvider) => {
     setSelectedProvider(p);
@@ -188,6 +269,22 @@ export default function App() {
  const repoName = activeWorkspace ? activeWorkspace.split(/[\\/]/).filter(Boolean).pop() || activeWorkspace : t.noRepo;
 
   const resolveFile = useMemo(() => buildFileResolver(fileTree), [fileTree]);
+
+  const openExternalUrl = useCallback((url: string) => {
+    import('@tauri-apps/plugin-opener')
+      .then(m => m.openUrl(url))
+      .catch(() => window.open(url, '_blank', 'noopener,noreferrer'));
+  }, []);
+
+  const openInAppBrowser = useCallback((url: string) => {
+    openRightTab('browser');
+    embeddedBrowser.navigate(url).catch(() => {});
+  }, [openRightTab]);
+
+  const linkHandlers = useMemo(
+    () => ({ openInAppBrowser, openExternal: openExternalUrl }),
+    [openInAppBrowser, openExternalUrl]
+  );
 
   const getMessageText = useCallback((msgId: string) => {
   if (msgId === 'streaming') return streamingState?.text || '';
@@ -247,7 +344,12 @@ export default function App() {
         e.preventDefault();
         setIsSidebarOpen(prev => !prev);
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'g' || e.key === 'G')) { e.preventDefault(); openRightTab('files'); }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'g' || e.key === 'G')) {
+        if (!(e.target as HTMLElement | null)?.closest?.('.monaco-editor')) {
+          e.preventDefault();
+          openRightTab('files');
+        }
+      }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'j' || e.key === 'J')) { e.preventDefault(); openRightTab('terminal'); }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'e' || e.key === 'E')) { e.preventDefault(); openRightTab('changes'); }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); openRightTab('browser'); }
@@ -260,9 +362,18 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isSettingsOpen, rightPanelTab, messages.length, streamingState, toggleRightPanel, openRightTab, isFilterModalOpen, folderPickerOpen, sendAction]);
 
+  const isChatInaccessible = Boolean(
+    inaccessibleChat && (!inaccessibleChat.sessionId || inaccessibleChat.sessionId === currentSessionId)
+  );
+
+  useEffect(() => {
+    if (isChatInaccessible) setQueuedPrompts([]);
+  }, [isChatInaccessible]);
+
   return (
-    <UpdateGate>
+    <UpdateGate lang={language}>
     <FileResolverContext.Provider value={resolveFile}>
+    <LinkOpenerContext.Provider value={linkHandlers}>
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', width: '100vw', background: 'var(--bg-primary)', overflow: 'hidden' }}>
         <TopMenuBar
           activeWorkspace={activeWorkspace}
@@ -271,7 +382,7 @@ export default function App() {
           onNewChat={() => sendAction('new_chat')}
           onOpenFolder={handleOpenFolder}
           onToggleTab={(tb) => { if (rightPanelTab === tb) setRightPanelTab(null); else openRightTab(tb); }}
-          onOpenFilters={() => setIsSettingsOpen(true)}
+          onOpenFilters={() => { setSettingsCategory('codeIntelligence'); setIsSettingsOpen(true); }}
           onDiagnose={() => sendAction('diagnose')}
           lang={language}
         />
@@ -301,10 +412,10 @@ export default function App() {
               onBrowseInApp={handleBrowseInApp}
               onOpenWorkspace={(p) => openWorkspace(p)}
               onStartScratch={() => sendAction('start_scratch')}
-              onOpenFilters={() => setIsSettingsOpen(true)}
+              onOpenFilters={() => { setSettingsCategory('codeIntelligence'); setIsSettingsOpen(true); }}
               onLoadSession={(id) => loadSession(id)}
               onDeleteSession={(id) => sendAction('delete_session', { sessionId: id })}
-              onDiagnose={() => setIsSettingsOpen(true)}
+              onDiagnose={() => { setSettingsCategory('browser'); setIsSettingsOpen(true); }}
               onToggleSidebar={() => setIsSidebarOpen(false)}
               lang={language}
             />
@@ -368,6 +479,8 @@ export default function App() {
                     );
                   }}
                   providerLocked={Boolean(currentSessionId)}
+                  showTips={appSettings.showTips}
+                  submitWithCtrlEnter={appSettings.submitWithCtrlEnter}
                   lang={language}
                 />
               ) : (
@@ -383,7 +496,11 @@ export default function App() {
                   activeRightTab={rightPanelTab}
                   openTabs={openTabs}
                   onCloseTab={closeRightTab}
-                  onReRunPrompt={(text, skillId) => sendPrompt(text, autoApplyPatch, [], ignoredPatterns, [], skillId || null, !requireCommandApproval)}
+                  onReRunPrompt={
+                    isChatInaccessible
+                      ? undefined
+                      : (text, skillId) => sendPrompt(text, autoApplyPatch, [], ignoredPatterns, [], skillId || null, !requireCommandApproval)
+                  }
                   onOpenIDE={() => sendAction('open_workspace_explorer')}
                   lang={language}
                   hasMoreMessages={hasMoreMessages}
@@ -396,7 +513,17 @@ export default function App() {
                   networkRetry={networkRetry}
                   captchaRequired={captchaRequired}
                   sessionId={currentSessionId}
+                  toolDensity={appSettings.toolDensity}
                   inputBar={
+                    isChatInaccessible && inaccessibleChat ? (
+                      <InaccessibleChatNotice
+                        provider={inaccessibleChat.provider}
+                        isRechecking={isRecheckingChat}
+                        onRecheck={recheckChatAccessibility}
+                        onNewChat={() => sendAction('new_chat')}
+                        lang={language}
+                      />
+                    ) : (
                     <ChatInputBar
                       isRunning={isRunning}
                       isDeepThink={isDeepThink}
@@ -413,6 +540,15 @@ export default function App() {
                         setIsDeepThink(!isDeepThink);
                         sendAction('set_deep_think', { enabled: !isDeepThink });
                       }}
+                      submitWithCtrlEnter={appSettings.submitWithCtrlEnter}
+                      newMessageBehavior={appSettings.newMessageBehavior}
+                      queuedPrompts={queuedPrompts}
+                      onQueuePrompt={(text, attachments) => setQueuedPrompts(q => [...q, { id: Math.random().toString(36).slice(2, 9), text, attachments, skillId: null }])}
+                      onRemoveQueued={(id) => setQueuedPrompts(q => q.filter(x => x.id !== id))}
+                      onInterruptSend={(text, attachments) => {
+                        pendingInterruptRef.current = { id: 'int', text, attachments, skillId: null };
+                        sendAction('stop_task');
+                      }}
                       onSend={(text, attachments) => sendPrompt(text, autoApplyPatch, [], ignoredPatterns, attachments, null, !requireCommandApproval)}
                       onStop={() => sendAction('stop_task')}
                       onOpenFolder={handleOpenFolder}
@@ -420,6 +556,7 @@ export default function App() {
                       onHideBrowser={() => sendAction('hide_provider_browser', { provider: selectedProvider })}
                       lang={language}
                     />
+                    )
                   }
                 />
               )}
@@ -444,8 +581,19 @@ export default function App() {
               fileTree={fileTree}
               selectedFileName={selectedFileName}
               selectedFileContent={selectedFileContent}
+              repoName={repoName}
+              activeWorkspace={activeWorkspace}
+              onRefreshFiles={() => { if (activeWorkspace) openWorkspace(activeWorkspace); }}
+              fileMetaMap={fileMetaMap}
+              onSaveFile={saveFile}
+              onCreateItem={createWorkspaceItem}
+              onRenameItem={renameWorkspaceItem}
+              onDeleteItem={deleteWorkspaceItem}
               agentStatus={agentStatus}
               isRunning={isRunning}
+              theme={theme}
+              codeFontSize={appSettings.codeFontSize}
+              codeWordWrap={appSettings.codeWordWrap}
               onClose={() => setRightPanelTab(null)}
               onApprovePatch={() => sendAction('approve_patch')}
               onRejectPatch={() => sendAction('reject_patch')}
@@ -490,6 +638,15 @@ export default function App() {
                 onClose={() => setIsSettingsOpen(false)}
                 onRunDiagnostic={() => sendAction('diagnose')}
                 diagnosticResult={diagnosticResult}
+                initialCategory={settingsCategory}
+                settings={appSettings}
+                onUpdateSettings={updateAppSettings}
+                ignoredPatterns={ignoredPatterns}
+                onUpdateIgnored={(list) => {
+                  setIgnoredPatterns(list);
+                  localStorage.setItem('magnum_ignored_list', JSON.stringify(list));
+                  sendAction('update_ignored_list', { ignored: list, path: activeWorkspace });
+                }}
               />
             </div>
           )}
@@ -509,6 +666,7 @@ export default function App() {
         <AppDialogHost lang={language} />
         <ChatGptMemoryModalHost lang={language} />
         <ImageViewerHost lang={language} />
+        <LinkPreviewHost lang={language} />
         <FolderPickerModal
           open={folderPickerOpen}
           notice={folderPickerNotice}
@@ -529,8 +687,11 @@ export default function App() {
           }}
           getMessageText={getMessageText}
           getBackendAuth={getBackendAuth}
+          onOpenInAppBrowser={openInAppBrowser}
+          onOpenExternal={openExternalUrl}
           />
           </div>
+          </LinkOpenerContext.Provider>
           </FileResolverContext.Provider>
           </UpdateGate>
   );
